@@ -1,0 +1,81 @@
+# =====================================================================
+# QDeck —— 版本控制忽略清单
+# =====================================================================
+#
+# ★ 这个文件最重要的一条在最下面：
+#   第三方内核驱动（data/Plugins/*.sys）绝对不能进仓库 ★
+#   那是 OpenHardwareMonitor / NBFC 的东西，不是本项目的代码，
+#   而且 Windows Defender 会直接报毒。开源仓库里带它会：
+#     ① 涉及第三方授权问题
+#     ② 让整个项目被安全软件标记
+#     ③ 给别人带来"clone 下来就报毒"的体验
+
+
+# ---- 构建产物 ----
+dist/
+build/
+*.spec.bak
+__pycache__/
+*.py[cod]
+*$py.class
+
+
+# ---- 开发脚本的临时输出 ----
+# 这些是 _find.py / _check.py / _build.py 之类的中间结果，不是源码
+_find*.txt
+_log.txt
+_self.txt
+_result.txt
+_build_log.txt
+_check_out.txt
+_watch_log.txt
+_map.txt
+_colors.txt
+_xaml.txt
+_revo.txt
+_bios.txt
+_diff.txt
+_task*.txt
+_startup.txt
+t.txt
+_*.png
+_*.ico
+
+
+# ---- 运行日志 / 备份 ----
+*.log
+backup/
+config.before-rename.json
+acl-report/
+.codex-attachments/
+.idea/
+QDeck-diagnostics*.txt
+build_setup/
+
+
+# =====================================================================
+# ★★★ 第三方二进制 —— 绝不进仓库 ★★★
+# =====================================================================
+
+# OpenHardwareMonitor 的内核驱动 + NBFC 的插件。
+# 不是本项目的代码，而且带内核驱动会触发杀软报毒。
+data/Plugins/
+
+# 第三方命令行工具 / 程序集（ec-probe.exe、LibreHardwareMonitorLib.dll 等）。
+# 运行时需要，但由用户自己准备，不随仓库分发。
+data/*.exe
+data/*.dll
+data/LibreHardwareMonitorLib.dll
+data/LeiShen.ico
+
+# 保险：任何位置的内核驱动都不进
+*.sys
+
+
+# ---- 但下面这些是"我们自己生成的"，要进仓库 ----
+# 导航图标和性能模式图标都是 _icons.py 画出来的，属于本项目的资源。
+!data/icons/
+!data/icons/**
+!data/fancontrol.ico
+!data/CPU.png
+!data/GPU.png
