@@ -1002,10 +1002,10 @@ def current_refresh_rate(device=None):
         return None
 
 
-def list_refresh_rates(device=None):
+def list_refresh_rates(device=None, *, current_mode=None):
     """当前分辨率下可选的刷新率列表（升序）。"""
     try:
-        cur = display_mode(device)
+        cur = current_mode if current_mode is not None else display_mode(device)
         if cur is None:
             return []
         w, h = int(cur.dmPelsWidth), int(cur.dmPelsHeight)
@@ -1560,7 +1560,7 @@ def on_battery() -> bool:
 BATTERY_BLOCKED_MODES = ("Game", "HighPerformance")
 
 
-def screen_model_text(device=None) -> str:
+def screen_model_text(device=None, *, include_refresh=True) -> str:
     """屏幕标识：厂商 + 型号码（EDID 里能拿到的部分）。
 
     走 EnumDisplayDevices 拿显示器 DeviceID（形如 MONITOR\\<厂商码><型号码>\\…），
@@ -1604,7 +1604,7 @@ def screen_model_text(device=None) -> str:
                         mfg = {"BOE": "京东方", "LGD": "LG", "AUO": "友达",
                                "CSO": "华星", "SDC": "三星",
                                "CMN": "群创"}.get(mfg, mfg)
-                        hz = current_refresh_rate(device)
+                        hz = current_refresh_rate(device) if include_refresh else None
                         return f"{mfg} {prod}" + (f" {hz}Hz" if hz else "")
                     j += 1
             i += 1

@@ -13,12 +13,12 @@ QDeck 按机型档案选择通道。未匹配调速档案的设备只提供监�
 
 ## 下载与安装
 
-当前发行版为 **5.35.1**。[更新记录](https://github.com/youjin304/QDeck/releases/tag/v5.35.1) · [全部版本](https://github.com/youjin304/QDeck/releases)
+当前发行版为 **5.35.2**。[更新记录](https://github.com/youjin304/QDeck/releases/tag/v5.35.2) · [全部版本](https://github.com/youjin304/QDeck/releases)
 
 | 下载 | 使用方式 |
 | --- | --- |
-| [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.1/QDeckSetup.exe) | 运行 `QDeckSetup.exe`。 |
-| [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.1/QDeck-5.35.1-portable.zip) | 解压整个 ZIP，在解压后的 `QDeck` 文件夹中运行 `QDeck.exe`。 |
+| [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.2/QDeckSetup.exe) | 运行 `QDeckSetup.exe`。 |
+| [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.2/QDeck-5.35.2-portable.zip) | 解压整个 ZIP，在解压后的 `QDeck` 文件夹中运行 `QDeck.exe`。 |
 
 两种发行包都带有 Python、Qt、LibreHardwareMonitor 和 **NBFC 1.6.3 命令行组件**（含 `ec-probe.exe` 与 `nbfc.exe`），可直接使用随包组件。已安装的 NBFC 路径也是 `ec-probe` 的兼容查找位置。固件调速需要管理员权限和对应通道通过自检。
 
@@ -40,7 +40,7 @@ QDeck 按机型档案选择通道。未匹配调速档案的设备只提供监�
 
 ## 与原厂 Demo / ControlCenter 的关系
 
-| 能力 | QDeck 5.35.1 的实现 |
+| 能力 | QDeck 5.35.2 的实现 |
 | --- | --- |
 | **监控与自定义风扇** | QDeck 直接使用匹配档案的硬件通道，无需打开原厂界面。见[两套风扇调控通道](#两套风扇调控通道)。 |
 | **办公 / 游戏 / 狂暴** | QDeck 可以切换已安装的原厂 Windows 电源方案。911X 和匹配的 S8 档案还提供「性能联动」，需用户开启并手动确认，固件档位由机型和协议校验限制。S8 的实机写入效果待验证。 |
@@ -50,15 +50,17 @@ QDeck 按机型档案选择通道。未匹配调速档案的设备只提供监�
 
 固件写入按机型档案和命令白名单放行。911X 曾在跨机型测试灯光命令时出现键盘异常，因此该档案保持灯光控制关闭。对应的原厂功能判断和固件核查记录见 [固件协议](docs/固件协议.md#官方控制台按机型切换灯区)。
 
+原厂 Demo 的三档由本机固件执行。911X（H45）和采用 HX 55 W 处理器的机型可以共用档位入口，具体 CPU / GPU 功耗限制由各自的固件策略决定。QDeck 暂未提供跨机型的功耗墙显示或自定义。参见 [性能档位分析](docs/逆向记录.md)。
+
 ## 当前限制与验证情况
 
 - **轮询开销**。911X 档案的默认采样间隔是 4 秒。只读模式默认关闭风扇寄存器轮询。配置里的 `read_ec_in_readonly` 打开且通道可用时，每轮会分别为两路风扇启动一次 `ec-probe`。长期运行的 CPU 开销尚无公开基准。
-- **测试覆盖**。当前公开仓库没有自动化测试套件和 CI。发行验证包括模拟运行、打包检查，以及机型表中标出的实机测试。模拟结果用于检查程序流程，调速和交还控制权的效果需对应真机确认。
+- **测试覆盖**。机型识别和适配包可用 `python -m unittest discover -s tests` 离线验证。发行验证还包括模拟运行、打包检查，以及机型表中标出的实机测试。调速和交还控制权的效果需对应真机确认。
 - **机型档案**。运行时按档案校验机型、固件和允许的命令，具体条件见上表。各机型的验证记录与恢复方法目前仍分布在代码和协议文档中，档案尚未统一记录这些证据。[机型档案](qdeck_hardware.py) · [风扇控制与恢复](qdeck_ec.py) · [固件记录](docs/固件协议.md)
 
 ## 反馈与机型适配
 
-- 在「概览 → 设备详情」查看机型档案，在「设置 → 数据与诊断」导出诊断报告。反馈适配问题时，请附上商品型号、主板、BIOS、EC 版本和遇到的问题，并检查报告中是否有不想公开的信息。[提交 Issue](https://github.com/youjin304/QDeck/issues)
+- 在「概览 → 设备详情」可查看模具判定依据并导出机型适配包。JSON 包含机型、主板、BIOS / EC、CPU / GPU、已取得的固件身份和自检状态。适配包在本地保存，由用户选择是否分享。遇到 EC 超时等运行问题，可另在「设置 → 数据与诊断」导出完整诊断报告。[提交 Issue](https://github.com/youjin304/QDeck/issues)
 - 「设置 → 关于 QDeck」可打开发布页、检查更新，或联系作者。邮件草稿可编辑，最近 EC 日志由用户选择是否加入。
 
 ## 源码与构建
@@ -69,14 +71,14 @@ QDeck 按机型档案选择通道。未匹配调速档案的设备只提供监�
 
 ```powershell
 python -m pip install PySide6-Essentials==6.8.3 PyInstaller pythonnet Pillow
-python -m PyInstaller --distpath dist/v5.35.1 qdeck_520.spec
+python -m PyInstaller --distpath dist/v5.35.2 qdeck_520.spec
 powershell -NoProfile -ExecutionPolicy Bypass -File installer/build_setup_520.ps1
 ```
 
 模拟运行与内存测量可使用独立配置，报告包含工作集和私有提交量。
 
 ```powershell
-./dist/v5.35.1/QDeck/QDeck.exe --sim --benchmark --config build/qdeck-bench.json --memory-report build/qdeck-memory.json
+./dist/v5.35.2/QDeck/QDeck.exe --sim --benchmark --config build/qdeck-bench.json --memory-report build/qdeck-memory.json
 ```
 
 | 深入阅读 | 内容 |

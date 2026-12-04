@@ -35,6 +35,22 @@ def system_model_name() -> str:
     return system_identity()[1]
 
 
+def firmware_identity_text(native) -> tuple[str | None, str | None]:
+    sku = getattr(native, "native_sku", None)
+    protocol = getattr(native, "native_protocol", None)
+    return (f"0x{sku:02X}" if sku is not None else None,
+            f"0x{protocol:04X}" if protocol is not None else None)
+
+
+QUANTA_CHASSIS_BY_BOARD = {
+    "NLXB": "广达 NLX",
+    "NL5": "广达 NL5",
+    "NLZD": "广达 NLZD",
+    "NLZE": "广达 NLZE",
+    "NLY": "广达 NLY",
+}
+
+
 @dataclass(frozen=True)
 class DeviceProfile:
     name: str
@@ -64,6 +80,35 @@ class DeviceProfile:
     @property
     def requires_session_arm(self) -> bool:
         return self.uses_native_fan_control or self.register_firmware_identity is not None
+
+    def chassis_match(self, model: str, native=None, *, manufacturer="") -> tuple[str, str]:
+        """Return the chassis label and the evidence used to select it."""
+        model = "".join(model.upper().split())
+        board_family = QUANTA_CHASSIS_BY_BOARD.get(self.board)
+        if board_family:
+            return board_family, f"SMBIOS 主板型号 {self.board}"
+        board_is_placeholder = self.board in {"", "TYPE2PROJECTNAME", "DEFAULT STRING", "TO BE FILLED BY O.E.M."}
+        if model == "QNLXS" and board_is_placeholder:
+            identity = (native.native_sku, native.native_protocol) if native else None
+            if self.register_firmware_identity is not None and identity == self.register_firmware_identity:
+                return QUANTA_CHASSIS_BY_BOARD["NLXB"], "QNLXS 搭配 SP122、EC 5.27，且固件回报 SKU 0x30 和协议 0x010D"
+            if self.register_firmware_identity is None:
+                return "", "已识别 QNLXS，当前 BIOS / EC 组合尚未登记"
+            if identity is None or None in identity:
+                return "", "已识别 QNLXS，等待固件 SKU 和协议回帧"
+            return "", "QNLXS 固件回帧与已登记组合不符"
+
+        # OEMs sometimes repeat the retail name in both SMBIOS fields.
+        board = "".join(self.board.split())
+        for vendor_pattern, model_pattern in (
+            (r"\bCOLORFUL\b|七彩虹", r"(?:COLORFUL|七彩虹)?(?:隐星)?G16PRO(?:25)?"),
+            (r"\bHASEE\b|神舟", r"(?:HASEE|神舟)?(?:战神)?T10PRO"),
+        ):
+            if (re.search(vendor_pattern, manufacturer, re.IGNORECASE)
+                    and re.fullmatch(model_pattern, model)
+                    and (board_is_placeholder or re.fullmatch(model_pattern, board))):
+                return "广达 NL5（按机型匹配）", "SMBIOS 厂商与商品型号吻合，待真机固件核对"
+        return "", "主板型号和厂商 / 商品型号未命中已登记组合"
 
     @property
     def status(self) -> str:
@@ -117,7 +162,7 @@ def match_device_profile(vendor, model, board, bios, ec) -> DeviceProfile:
                                      native_skus=frozenset({0x33, 0x35}), fan_count=3,
                                      light_zones=keyboard + ((8, "Logo 灯"),))
             return DeviceProfile("雷神 猎刃 16 · NL5", board)
-    if board in {"NL5", "NLXB", "NLZD", "NLZE", "NLY"}:
+    if board in QUANTA_CHASSIS_BY_BOARD:
         return DeviceProfile(f"广达 {board}", board)
     return DeviceProfile("未匹配档案", board)
 

@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$version = '5.35.1'
+$version = '5.35.2'
 $name = "QDeck $version"
 # Reuse the previous install path and registry key for in-place upgrades.
 $root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\QDeck 5.20 Preview'

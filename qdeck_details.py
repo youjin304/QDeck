@@ -72,6 +72,8 @@ class DiskTable(QTreeWidget):
 class DeviceDetails(AnchoredDialog):
     def __init__(self, window):
         super().__init__(window, "设备详情", 680, 480)
+        self.device_profile = window.device_profile
+        self.manufacturer = qdeck_hardware.system_identity()[0]
         layout = self.body
         hardware, info = window.overview_card("系统与固件", "model")
         fields = QHBoxLayout()
@@ -90,6 +92,11 @@ class DeviceDetails(AnchoredDialog):
         self.profile = label(f"{window.device_profile.name} · {window.device_profile.status}", "muted")
         self.profile.setWordWrap(True)
         info.addWidget(self.profile)
+        self.chassis = label("", "muted")
+        info.addWidget(self.chassis)
+        self.match_reason = label("", "muted")
+        self.match_reason.setWordWrap(True)
+        info.addWidget(self.match_reason)
         self.identity = label("", "muted")
         self.identity.setWordWrap(True)
         self.identity.hide()
@@ -120,6 +127,13 @@ class DeviceDetails(AnchoredDialog):
 
         actions = QHBoxLayout()
         actions.addStretch()
+        export = QPushButton("导出适配包…")
+        export.clicked.connect(window.export_adaptation)
+        actions.addWidget(export)
+        self.copy_machine_button = QPushButton("复制机型信息")
+        self.copy_machine_button.clicked.connect(self.copy_machine)
+        self.copy_machine_button.setEnabled(False)
+        actions.addWidget(self.copy_machine_button)
         self.copy_button = QPushButton("复制详情")
         self.copy_button.clicked.connect(self.copy_details)
         self.copy_button.setEnabled(False)
@@ -128,15 +142,19 @@ class DeviceDetails(AnchoredDialog):
         self.disk_info = []
 
     def set_firmware_identity(self, native):
+        family, reason = self.device_profile.chassis_match(
+            self.firmware["model"].text(), native, manufacturer=self.manufacturer)
+        self.chassis.setText(f"模具家族 · {family or '待确认'}")
+        self.match_reason.setText(f"识别依据 · {reason}")
         fields = []
         if native is not None:
-            if native.native_sku is not None:
-                fields.append(f"固件 SKU 0x{native.native_sku:02X}")
-            if native.native_protocol is not None:
-                fields.append(f"协议 0x{native.native_protocol:04X}")
+            sku, protocol = qdeck_hardware.firmware_identity_text(native)
+            fields.extend((f"固件 SKU {sku or '—'}", f"协议 {protocol or '—'}"))
             fields.append("固件监控" if native.native_verified else "系统监控")
         self.identity.setText(" · ".join(fields))
         self.identity.setVisible(bool(fields))
+        if self.isVisible():
+            self.place_over_owner()
 
     def set_details(self, result):
         firmware, self.disk_info = result
@@ -159,15 +177,21 @@ class DeviceDetails(AnchoredDialog):
         self.disks.setVisible(bool(self.disk_info))
         self.disks.updateGeometry()
         self.disks.scrollToTop()
+        self.copy_machine_button.setEnabled(True)
         self.copy_button.setEnabled(True)
         if self.isVisible():
             self.place_over_owner()
 
-    def copy_details(self):
+    def machine_lines(self):
         model, board, bios, ec = [self.firmware[key].text() for key in ("model", "board", "version", "ec")]
-        lines = [f"{model}    主板 {board}    BIOS {bios}    EC {ec}", self.profile.text()]
-        if self.identity.text():
-            lines.append(self.identity.text())
+        return [f"{self.manufacturer or '—'} · {model}", f"主板 {board} · BIOS {bios} · EC {ec}", self.chassis.text(),
+                self.match_reason.text(), self.identity.text() or "固件 SKU / 协议 · 未取得"]
+
+    def copy_machine(self):
+        QApplication.clipboard().setText("\n".join(self.machine_lines()))
+
+    def copy_details(self):
+        lines = self.machine_lines() + [self.profile.text()]
         lines.extend(qdeck_hardware.fmt_disk_line(disk) for disk in self.disk_info)
         QApplication.clipboard().setText("\n".join(lines))
 

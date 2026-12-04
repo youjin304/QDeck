@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QSignalBlocker, QTimer, Qt
 from PySide6.QtWidgets import QApplication, QFormLayout, QHBoxLayout, QPushButton
 
 from qdeck_dialogs import MessageDialog, dialog_file
@@ -66,12 +66,13 @@ def display_settings(window):
             add.setEnabled(False)
             return
         mode = qdeck_windows.display_mode(device)
-        hz = qdeck_windows.current_refresh_rate(device)
-        available.setText(f"{hz} Hz  ·  {mode.dmPelsWidth} × {mode.dmPelsHeight}" if mode and hz else "无法读取")
-        for rate in qdeck_windows.list_refresh_rates(device):
+        hz = mode.dmDisplayFrequency if mode is not None else 0
+        available.setText(f"{hz} Hz  ·  {mode.dmPelsWidth} × {mode.dmPelsHeight}" if hz else "无法读取")
+        supported = qdeck_windows.list_refresh_rates(device, current_mode=mode) if mode is not None else ()
+        for rate in supported:
             rates.addItem(f"{rate} Hz", rate)
         rates.setCurrentIndex(rates.findData(hz))
-        apply_rate.setEnabled(hz is not None and rates.count() > 1)
+        apply_rate.setEnabled(bool(hz) and rates.count() > 1)
         try:
             names, selected = display.profiles(device)
         except OSError as error:
@@ -91,15 +92,13 @@ def display_settings(window):
 
     def detect():
         previous = screens.currentData() or window.screen().name()
-        screens.blockSignals(True)
-        screens.clear()
-        for number, screen in enumerate(QApplication.screens(), 1):
-            device = screen.name()
-            hz = qdeck_windows.current_refresh_rate(device)
-            panel = qdeck_windows.screen_model_text(device).removesuffix(f" {hz}Hz") or screen.model()
-            screens.addItem(f"{number} · {panel or '显示器'}", device)
-        screens.setCurrentIndex(max(0, screens.findData(previous)))
-        screens.blockSignals(False)
+        with QSignalBlocker(screens):
+            screens.clear()
+            for number, screen in enumerate(QApplication.screens(), 1):
+                device = screen.name()
+                panel = qdeck_windows.screen_model_text(device, include_refresh=False) or screen.model()
+                screens.addItem(f"{number} · {panel or '显示器'}", device)
+            screens.setCurrentIndex(max(0, screens.findData(previous)))
         update_device()
 
     def change_rate():

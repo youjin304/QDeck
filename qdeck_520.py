@@ -47,16 +47,10 @@ from qdeck_widgets import (
 )
 
 
-APP_VERSION = "5.35.1"
+APP_VERSION = "5.35.2"
 TEXT_SIZES = (80, 90, 100, 110, 125, 140)
 FAN_CONTROL_UNAVAILABLE = "风扇由固件调速。当前机型的写入通道尚未验证，无法启用跟随曲线。"
 THEMES = (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"), ("custom", "自定义"))
-SECTIONS = (
-    ("外观", ("显示与文字", "主题与配色", "应用图标")),
-    ("风扇与电源", ("控制模式", "性能联动", "采样与保护")),
-    ("快捷键", ("全局快捷键",)),
-    ("系统", ("开机自启", "数据与诊断", "内存占用", "关于 QDeck")),
-)
 OVERVIEW, FANS, PERIPHERALS, HISTORY, SETTINGS, HELP = range(6)
 ICONS = ("layout-dashboard", "fan", "keyboard", "chart-no-axes-combined", "settings", "circle-question-mark")
 
@@ -1396,23 +1390,37 @@ class Window(QWidget):
         main.addStretch()
         self.setting_pages = {}
         self.setting_panel = None
-        self.setting_builders = (
-            self.display_settings, self.theme_settings, self.icon_settings,
-            self.control_settings, self.performance_settings, self.timing_settings,
-            self.hotkey_settings, self.startup_settings,
-            self.data_settings, self.memory_settings, self.about_settings,
+        sections = (
+            ("外观", (
+                ("显示与文字", self.display_settings),
+                ("主题与配色", self.theme_settings),
+                ("应用图标", self.icon_settings),
+            )),
+            ("风扇与电源", (
+                ("控制模式", self.control_settings),
+                ("性能联动", self.performance_settings),
+                ("采样与保护", self.timing_settings),
+            )),
+            ("快捷键", (("全局快捷键", self.hotkey_settings),)),
+            ("系统", (
+                ("开机自启", self.startup_settings),
+                ("数据与诊断", self.data_settings),
+                ("内存占用", self.memory_settings),
+                ("关于 QDeck", self.about_settings),
+            )),
         )
-        index = 0
-        for group, names in SECTIONS:
+        self.setting_builders = []
+        for group, pages in sections:
             navigation.buttons.addWidget(label(group, "settingGroup"))
-            for name in names:
+            for name, build_page in pages:
+                index = len(self.setting_builders)
+                self.setting_builders.append(build_page)
                 tab = button(name, lambda checked=False, i=index: self.select_setting(i))
                 tab.setProperty("side", True)
                 tab.setCheckable(True)
                 nav.addButton(tab, index)
                 navigation.buttons.addWidget(tab)
                 tab.toggled.connect(lambda checked, item=tab: navigation.select(item) if checked else None)
-                index += 1
         navigation.buttons.addStretch()
         layout.addWidget(rail)
         layout.addWidget(scroll, 1)
@@ -2462,6 +2470,17 @@ class Window(QWidget):
         self.run_io(lambda: Path(path).write_text(qdeck_diagnostics.build_diagnostic_report(
             self, version=APP_VERSION, probe_buffer=False), encoding="utf-8"),
                     lambda _result: self.feedback.setText("诊断报告已导出"))
+
+    def export_adaptation(self):
+        path = dialog_file(self.device_dialog or self, "导出机型适配包", "QDeck-adaptation.json", "JSON (*.json)", save=True)
+        if not path:
+            return
+
+        def save():
+            report = qdeck_diagnostics.build_adaptation_report(self, version=APP_VERSION)
+            Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        self.run_io(save, lambda _result: self.feedback.setText("机型适配包已导出"))
 
     def about_settings(self):
         from PySide6.QtNetwork import (

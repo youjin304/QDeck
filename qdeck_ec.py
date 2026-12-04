@@ -598,21 +598,28 @@ class ControlWorker:
         self.history = history
         self.use_sim = use_sim
         self.sensors = None
-        self.running = False
+        self._stop_requested = threading.Event()
+        self._stop_requested.set()
         self.thread: threading.Thread | None = None
         self.latest = {"cpu": None, "gpu": None, "cpu_fan": None, "gpu_fan": None,
                        "time": None, "ok": False}
         self.lock = threading.Lock()
         self.status = "启动中…"
 
+    @property
+    def running(self) -> bool:
+        return not self._stop_requested.is_set()
+
     def start(self) -> None:
-        self.running = True
+        if self.thread is not None and self.thread.is_alive():
+            return
+        self._stop_requested.clear()
         self.thread = threading.Thread(target=self._run, name="fan-control", daemon=True)
         self.thread.start()
 
     def stop(self, restore: bool = True) -> bool:
         """停止采集线程；restore=True 时把风扇交回 EC，返回是否确认成功。"""
-        self.running = False
+        self._stop_requested.set()
         if restore:
             self.ec.stop_writes()
         t = self.thread
@@ -634,14 +641,6 @@ class ControlWorker:
     def curves(self):
         mode = self.cfg.get("current_mode", default="办公模式")
         return self.cfg.mode_curve(mode, "cpu"), self.cfg.mode_curve(mode, "gpu")
-
-    def _ec_is_auto(self) -> bool:
-        """检查 CPU 风扇寄存器是否处于自动调度。"""
-        try:
-            raw = self.ec._read_reg_verified(self.ec.REG_CPU)
-        except Exception:
-            return False
-        return ec_is_auto(raw)
 
     def _read_ec_fan(self, reg: str):
         """读取寄存器中的风扇控制百分比。"""
@@ -803,12 +802,7 @@ class ControlWorker:
                 self._ec_safety_watch()
             except Exception:
                 Log.exception("worker/ec_watch")
-            # 用 sleep 分片，停止时不用等一整个周期
-            slept = 0.0
-            while self.running and slept < interval:
-                step = min(0.15, interval - slept)
-                threading.Event().wait(step)
-                slept += step
+            self._stop_requested.wait(interval)
 
 
     def _ec_safety_watch(self) -> None:

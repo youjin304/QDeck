@@ -11,7 +11,9 @@ from ctypes import wintypes
 
 from qdeck_data import APP_NAME, Log, log_path
 from qdeck_ec_trace import ec_activity
-from qdeck_hardware import GmWmiSensors, device_profile, diagnostic_hardware, smbios_bios_ec, system_model_name
+from qdeck_hardware import (
+    GmWmiSensors, device_profile, diagnostic_hardware, firmware_identity_text, smbios_bios_ec, system_identity,
+)
 from qdeck_windows import is_admin
 
 
@@ -114,6 +116,54 @@ def recent_ec_log(limit=40, *, errors_only=False):
     return list(lines)
 
 
+def build_adaptation_report(app, *, version) -> dict:
+    """Collect hardware identity and existing check results without issuing firmware requests."""
+    manufacturer, model, board = system_identity()
+    firmware = smbios_bios_ec()
+    cpu, graphics = diagnostic_hardware()
+    profile = app.device_profile
+    ec = app.ec
+    native = getattr(ec, "native", None)
+    family, reason = profile.chassis_match(model, native, manufacturer=manufacturer)
+    sku = getattr(native, "native_sku", None)
+    protocol = getattr(native, "native_protocol", None)
+    if ec is None:
+        check = "监控未初始化"
+    elif ec.simulated:
+        check = "模拟运行"
+    elif not profile.firmware_reads and not profile.has_fan_control:
+        check = "档案只开放系统监控"
+    elif (profile.register_firmware_identity is not None and sku is not None and protocol is not None
+          and (sku, protocol) != profile.register_firmware_identity):
+        check = "固件身份与风扇寄存器档案不符"
+    elif profile.native_skus and sku is not None and sku not in profile.native_skus:
+        check = "固件 SKU 与档案不符"
+    elif not ec.probe_ok:
+        check = "启动自检未通过"
+    elif profile.uses_native_fan_control and not ec.native_fan_supported:
+        check = "自定义风扇协议未通过校验"
+    else:
+        check = "启动自检已通过"
+
+    sku_text, protocol_text = firmware_identity_text(native)
+    return {
+        "schema_version": 1,
+        "qdeck_version": version,
+        "system": {"manufacturer": manufacturer, "model": model, "board": board,
+                   "bios_version": firmware.get("version"), "ec_version": firmware.get("ec"),
+                   "cpu": cpu, "graphics": graphics},
+        "chassis": {"family": family or None, "reason": reason},
+        "firmware": {"sku": sku_text, "protocol": protocol_text,
+                     "native_verified": bool(getattr(native, "native_verified", False))},
+        "control": {"profile": profile.name, "status": profile.status, "check": check,
+                    "fan_backend": ("RW_GMWMI" if profile.uses_native_fan_control
+                                    else "ec-probe" if profile.fan_register_control else None),
+                    "fan_ready": bool(ec and ec.can_control),
+                    "monitor_source": getattr(app.worker, "status", None),
+                    "write_commands": sorted(profile.firmware_writes)},
+    }
+
+
 def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> str:
     """收集版本、固件、EC 状态及近期日志。"""
     import platform as _pf
@@ -131,8 +181,15 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
     lines.append("")
     lines.append("【系统】")
     profile = device_profile()
-    add("机型", system_model_name() or "未知")
+    manufacturer, model, _ = system_identity()
+    ec = getattr(app, "ec", None)
+    native = getattr(ec, "native", None)
+    add("系统厂商", manufacturer or "未知")
+    add("机型", model or "未知")
     add("主板型号", profile.board or "未知")
+    family, reason = profile.chassis_match(model, native, manufacturer=manufacturer)
+    add("模具家族", family or "待确认")
+    add("识别依据", reason)
     add("机型档案", profile.name)
     add("控制能力", profile.status)
     add("档案默认轮询", f"{profile.default_poll_ms} ms")
@@ -159,6 +216,9 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
         add("EC 固件", info.get("ec") or "厂商未在 SMBIOS 中填写")
     else:
         add("SMBIOS", "读取失败")
+    sku, protocol = firmware_identity_text(native)
+    add("固件 SKU", sku or "未取得")
+    add("固件协议版本", protocol or "未取得")
 
     worker = getattr(app, "worker", None)
     add("采样状态", getattr(worker, "status", "未初始化"))
@@ -198,14 +258,9 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
     lines.append("")
     lines.append("【EC 控制器】")
     try:
-        ec = getattr(app, "ec", None) if app is not None else None
         if ec is not None:
-            if ec.native:
-                add("通道", "原生 WMI（RW_GMWMI）" if ec.native.native_verified else "系统监控")
-                if ec.native.native_sku is not None:
-                    add("固件 SKU", f"0x{ec.native.native_sku:02X}")
-                if ec.native.native_protocol is not None:
-                    add("固件协议版本", f"0x{ec.native.native_protocol:04X}")
+            if native is not None:
+                add("通道", "原生 WMI（RW_GMWMI）" if native.native_verified else "系统监控")
             elif not ec.profile.fan_register_control:
                 add("通道", "系统监控")
             if ec.profile.fan_register_control:
