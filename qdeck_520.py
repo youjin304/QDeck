@@ -47,7 +47,7 @@ from qdeck_widgets import (
 )
 
 
-APP_VERSION = "5.35"
+APP_VERSION = "5.35.1"
 TEXT_SIZES = (80, 90, 100, 110, 125, 140)
 FAN_CONTROL_UNAVAILABLE = "风扇由固件调速。当前机型的写入通道尚未验证，无法启用跟随曲线。"
 THEMES = (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"), ("custom", "自定义"))
@@ -2464,7 +2464,10 @@ class Window(QWidget):
                     lambda _result: self.feedback.setText("诊断报告已导出"))
 
     def about_settings(self):
-        from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+        from PySide6.QtNetwork import (
+            QNetworkAccessManager, QNetworkProxyFactory, QNetworkProxyQuery, QNetworkReply,
+            QNetworkRequest,
+        )
         from qdeck_contact import CONTACT_EMAIL, ContactDialog
         from qdeck_updates import LATEST_RELEASE_API, RELEASES_URL, newer_release
 
@@ -2477,21 +2480,34 @@ class Window(QWidget):
         def contact():
             ContactDialog(self, version=APP_VERSION, model=self.model, board=self.device_profile.board).exec()
 
-        def open_release(tag):
-            if not QDesktopServices.openUrl(QUrl(f"{RELEASES_URL}/tag/{tag}")):
+        def open_release():
+            tag = release.property("tag")
+            page = f"{RELEASES_URL}/tag/{tag}" if tag else RELEASES_URL
+            if not QDesktopServices.openUrl(QUrl(page)):
                 status.setText("无法打开浏览器。")
 
         def finished(reply):
             code = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
             error = reply.error()
+            rate_limited = code == 429 or (code == 403 and reply.rawHeader("X-RateLimit-Remaining") == b"0")
             body = bytes(reply.readAll())
             reply.deleteLater()
             check.setEnabled(True)
-            if code == 404:
-                status.setText("GitHub 暂无可读取的公开发布。")
-                return
             if error != QNetworkReply.NetworkError.NoError:
-                status.setText("暂时无法连接 GitHub，请稍后重试。")
+                qdeck_data.Log.write(f"[update] GitHub HTTP {code or '—'} · {error.name}")
+                if code == 404:
+                    status.setText("GitHub 暂无可读取的公开发布。")
+                elif rate_limited:
+                    status.setText("GitHub 请求次数已达上限，可打开发布页查看版本。")
+                elif code:
+                    status.setText(f"GitHub 返回 HTTP {code}，可打开发布页查看版本。")
+                elif error in (QNetworkReply.NetworkError.TimeoutError,
+                               QNetworkReply.NetworkError.OperationCanceledError):
+                    status.setText("连接 GitHub 超时，可打开发布页查看版本。")
+                elif error == QNetworkReply.NetworkError.SslHandshakeFailedError:
+                    status.setText("GitHub 安全连接建立失败，可打开发布页查看版本。")
+                else:
+                    status.setText("无法连接 GitHub，可打开发布页查看版本。")
                 return
             try:
                 tag = newer_release(body, APP_VERSION)
@@ -2501,24 +2517,28 @@ class Window(QWidget):
             status.setText(f"发现新版 {tag.removeprefix('v')}" if tag else "当前已是最新正式版。")
             if tag:
                 release.setProperty("tag", tag)
-                release.show()
+                release.setText("查看新版")
 
         def check_for_updates():
             check.setEnabled(False)
-            release.hide()
+            release.setProperty("tag", None)
+            release.setText("打开发布页")
             status.setText("正在检查 GitHub 发布…")
-            request = QNetworkRequest(QUrl(LATEST_RELEASE_API))
+            url = QUrl(LATEST_RELEASE_API)
+            proxies = QNetworkProxyFactory.systemProxyForQuery(QNetworkProxyQuery(url))
+            if proxies:
+                network.setProxy(proxies[0])
+            request = QNetworkRequest(url)
             request.setRawHeader(b"Accept", b"application/vnd.github+json")
             request.setRawHeader(b"User-Agent", b"QDeck")
-            request.setTransferTimeout(8000)
+            request.setTransferTimeout(15000)
             request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
                                  QNetworkRequest.RedirectPolicy.SameOriginRedirectPolicy)
             reply = network.get(request)
             reply.finished.connect(lambda: finished(reply))
 
         check = button("检查更新", check_for_updates)
-        release = button("查看新版", lambda: open_release(release.property("tag")))
-        release.hide()
+        release = button("打开发布页", open_release)
         email = button("联系作者", contact)
         email.setToolTip(CONTACT_EMAIL)
         row(box, check, release, email)

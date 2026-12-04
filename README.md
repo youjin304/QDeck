@@ -7,7 +7,9 @@ QDeck 面向 Windows，提供硬件监控、风扇曲线、外设设置和 EC �
 
 **开源，MIT 许可**（见 [LICENSE](LICENSE)）。第三方组件的许可也列在那里。
 
-### QDeck v5.35
+### QDeck v5.35.1
+
+更新检查使用 Windows 为 GitHub 配置的代理。关于页提供「打开发布页」，并显示超时、限流等错误。
 
 PySide6 Qt Widgets 的入口是 `qdeck_520.py`。`qdeck_core.py` 保留旧 Tk
 和脚本使用的兼容导入。配置及数据目录由 `qdeck_config.py`、`qdeck_data.py`
@@ -28,14 +30,14 @@ SKU 和协议版本。温度自检通过后启用固件监控，失败时回退�
 
 ```powershell
 python -m pip install PySide6-Essentials==6.8.3 PyInstaller pythonnet Pillow
-python -m PyInstaller --distpath dist/v5.35 qdeck_520.spec
+python -m PyInstaller --distpath dist/v5.35.1 qdeck_520.spec
 powershell -NoProfile -ExecutionPolicy Bypass -File installer/build_setup_520.ps1
 ```
 
 用独立配置测窗口和托盘内存。报告记录总工作集、私有工作集和私有提交量，按 100 MB 总工作集判定。
 
 ```powershell
-dist/v5.35/QDeck/QDeck.exe --sim --benchmark --config build/qdeck-bench.json --memory-report build/qdeck-memory.json
+dist/v5.35.1/QDeck/QDeck.exe --sim --benchmark --config build/qdeck-bench.json --memory-report build/qdeck-memory.json
 ```
 
 ### 设计原则
@@ -150,12 +152,12 @@ WMI 写入许可由机型档案指定。911X 档案只开放已验证的性能�
 
 | 路径 | 用途 |
 |---|---|
-| `qdeck_520.py` | 5.35 的 Qt 入口 |
+| `qdeck_520.py` | Qt 入口 |
 | `qdeck_520.spec` | 便携版打包配置 |
 | `installer/build_setup_520.ps1` | 使用便携版生成安装包 |
 | `data/` | 图标和运行时资源 |
 | `docs/` | 固件协议和设计记录 |
-| `dist/v5.35/` | 5.35 安装包和便携版 |
+| `dist/v5.35.1/` | 5.35.1 安装包和便携版 |
 | `fan_control.py`、`fan_control.spec` | 旧 Tk 版源码和打包配置 |
 
 ## 旧 Tk 版参考

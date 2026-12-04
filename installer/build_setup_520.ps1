@@ -5,10 +5,10 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $root = Split-Path -Parent $PSScriptRoot
 $release = if ($ReleaseDir) { (Resolve-Path -LiteralPath $ReleaseDir).Path } else {
-    Join-Path $root 'dist\v5.35'
+    Join-Path $root 'dist\v5.35.1'
 }
 $bundle = Join-Path $release 'QDeck'
-$build = Join-Path $root 'build\v5.35-setup'
+$build = Join-Path $root 'build\v5.35.1-setup'
 $installer = Join-Path $release 'QDeckSetup.exe'
 $zip = Join-Path $build 'QDeck.zip'
 $script = Join-Path $PSScriptRoot 'setup_520.ps1'

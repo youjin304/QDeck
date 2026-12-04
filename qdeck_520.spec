@@ -4,13 +4,14 @@ import re
 
 from PyInstaller.utils.win32 import versioninfo
 from qdeck_probe_files import PROBE_ASSEMBLIES, PROBE_PLUGINS
+from qdeck_updates import version_parts
 
 root = Path(SPECPATH)
 entry = root / "qdeck_520.py"
-version = re.search(r'^APP_VERSION = "(\d+\.\d+)"$', entry.read_text(encoding="utf-8"), re.MULTILINE)[1]
-version_parts = (*map(int, version.split(".")), 0, 0)
+version = re.search(r'^APP_VERSION = "([^"]+)"$', entry.read_text(encoding="utf-8"), re.MULTILINE)[1]
+file_version = (*version_parts(version), 0)
 version_resource = versioninfo.VSVersionInfo(
-    ffi=versioninfo.FixedFileInfo(filevers=version_parts, prodvers=version_parts),
+    ffi=versioninfo.FixedFileInfo(filevers=file_version, prodvers=file_version),
     kids=[
         versioninfo.StringFileInfo([versioninfo.StringTable("040904B0", [
             versioninfo.StringStruct("FileDescription", "QDeck"),
