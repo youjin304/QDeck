@@ -79,7 +79,7 @@ class DeviceProfile:
 
     @property
     def requires_session_arm(self) -> bool:
-        return self.uses_native_fan_control or self.register_firmware_identity is not None
+        return self.uses_native_fan_control
 
     def chassis_match(self, model: str, native=None, *, manufacturer="") -> tuple[str, str]:
         """Return the chassis label and the evidence used to select it."""
@@ -125,25 +125,28 @@ class DeviceProfile:
         return "当前机型与固件组合尚未验证，仅使用系统监控"
 
 
+def _nlx_fan_profile(name, board, register_identity=None) -> DeviceProfile:
+    gm = GmWmiSensors
+    return DeviceProfile(name, board, default_poll_ms=4000,
+                         firmware_reads=frozenset({gm.CODE_TEMP, gm.CODE_SUPPORT, gm.CODE_MODE}),
+                         firmware_writes=frozenset({gm.CODE_MODE}), fan_register_control=True,
+                         probe_firmware_identity=register_identity is not None,
+                         register_firmware_identity=register_identity)
+
+
 def match_device_profile(vendor, model, board, bios, ec) -> DeviceProfile:
     vendor, model, board, bios, ec = (str(value or "").strip().upper()
                                      for value in (vendor, model, board, bios, ec))
     gm = GmWmiSensors
     reads = frozenset({gm.CODE_TEMP, gm.CODE_SUPPORT})
-    power_mode = frozenset({gm.CODE_MODE})
     if model == "QNLXS":
-        register_identity = (0x30, 0x010D) if (bios, ec) == ("SP122", "5.27") else None
-        modes = power_mode if register_identity is not None else frozenset()
-        return DeviceProfile("广达 QNLXS", board, default_poll_ms=4000,
-                             firmware_reads=reads | modes, firmware_writes=modes,
-                             probe_firmware_identity=True,
-                             fan_register_control=register_identity is not None,
-                             register_firmware_identity=register_identity)
+        if (bios, ec) == ("SP122", "5.27"):
+            return _nlx_fan_profile("神舟 S8 · QNLXS", board, (0x30, 0x010D))
+        return DeviceProfile("广达 QNLXS", board, default_poll_ms=4000, firmware_reads=reads,
+                             probe_firmware_identity=True)
     if vendor in {"THUNDEROBOT", "雷神"} and model == "911X" and board == "NLXB":
         if bios == "TP122" and ec == "5.27":
-            return DeviceProfile("雷神 911X · NLXB", board, default_poll_ms=4000,
-                                 firmware_reads=reads | power_mode, firmware_writes=power_mode,
-                                 fan_register_control=True)
+            return _nlx_fan_profile("雷神 911X · NLXB", board)
         return DeviceProfile("雷神 911X · NLXB", board)
     if vendor in {"THUNDEROBOT", "雷神"}:
         keyboard = ((3, "键盘左区"), (4, "键盘中区"), (5, "键盘右区"))
@@ -814,11 +817,12 @@ class GmWmiSensors:
 class SensorsProxy:
     """优先用固件温度，保留备用传感器。"""
 
-    def __init__(self, primary, fallback):
+    def __init__(self, primary, fallback, *, fallback_factory=None):
         self.primary = primary
         self.fallback = fallback
+        self._fallback_factory = fallback_factory
         self.available = True
-        self._using = "primary"
+        self.firmware_temperatures_ready = False
 
     @property
     def name(self) -> str:
@@ -831,15 +835,19 @@ class SensorsProxy:
 
     def read_sample(self):
         fans = (None, None, None)
+        cpu = gpu = None
         if self.primary is not None and self.primary.available:
             snapshot = self.primary.read_all()
             cpu, gpu = snapshot[:2]
             fans = (snapshot + fans)[2:5]
-            if cpu is not None or gpu is not None:
-                self._using = "primary"
-                return (cpu, gpu), fans
-            self._using = "fallback"
-        return self.fallback.read(), fans
+        self.firmware_temperatures_ready = cpu is not None and gpu is not None
+        if self.firmware_temperatures_ready:
+            return (cpu, gpu), fans
+        if self._fallback_factory is not None:
+            self.fallback = self._fallback_factory()
+            self._fallback_factory = None
+        backup_cpu, backup_gpu = self.fallback.read()
+        return (backup_cpu if cpu is None else cpu, backup_gpu if gpu is None else gpu), fans
 
     def read_fans(self):
         """风扇转速。返回 (风扇1, 风扇2, 风扇3) —— 第三个读不到就是 None。
@@ -1848,9 +1856,12 @@ def build_sensors(use_sim: bool = False, prefer_gmwmi: bool = True, native=None)
             gm = None
 
     if gm is not None:
-        # 固件通道 能读温度，就不需要 LHM 了 —— 直接省掉那 50 MB
-        return SensorsProxy(gm, NullSensors())
+        return SensorsProxy(gm, NullSensors(), fallback_factory=lambda: _lhm_sensors(profile))
+    fallback = _lhm_sensors(profile)
+    return fallback if isinstance(fallback, NullSensors) else SensorsProxy(None, fallback)
 
+
+def _lhm_sensors(profile):
     dll = find_asset("LibreHardwareMonitorLib.dll")
     if not dll:
         Log.write("[sensors] LibreHardwareMonitorLib.dll 未找到，进入只读监控")
@@ -1858,7 +1869,7 @@ def build_sensors(use_sim: bool = False, prefer_gmwmi: bool = True, native=None)
     try:
         s = LHMSensors(dll, read_motherboard=bool(profile.firmware_reads) and not profile.probe_firmware_identity)
         Log.write(f"[sensors] LHM ready: {dll}")
-        return SensorsProxy(None, s)
+        return s
     except Exception:
         Log.exception("build_sensors")
         return NullSensors()

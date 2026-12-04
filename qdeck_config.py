@@ -10,7 +10,7 @@ from qdeck_data import Log, app_data_dir, config_path, resource_dir, script_dir
 from qdeck_windows import HOTKEY_ACTIONS, KEY_BLOCK_ITEMS, QT_HOTKEY_ACTIONS, parse_hotkey
 
 
-CONFIG_VERSION = 5
+CONFIG_VERSION = 6
 
 
 # 2. 配置存储：JSON + 防抖原子写（“记忆功能”的根基）
@@ -181,8 +181,10 @@ def clean_curve(raw, fallback):
 class ConfigStore:
     """线程安全 + 防抖 + 原子替换的配置存储。"""
 
-    def __init__(self, path: str | None = None, *, default_poll_ms: int | None = None):
+    def __init__(self, path: str | None = None, *, default_poll_ms: int | None = None,
+                 reset_legacy_follow: bool = False):
         self.path = path or config_path()
+        self.reset_legacy_follow = reset_legacy_follow
         self.lock = threading.RLock()
         self._save_lock = threading.RLock()
         self.data = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -259,6 +261,9 @@ class ConfigStore:
             dropped = (len(raw) - len(clean)) if isinstance(raw, dict) else 0
             Log.write(f"[config] 自定义颜色：保留 {len(clean)} 项"
                       + (f"，丢弃 {dropped} 项非法值" if dropped else ""))
+        if old_ver < 6 and self.reset_legacy_follow:
+            # S8 旧版的跟随授权仅适用于当次运行。
+            self.data["control"]["dry_run"] = True
         self.data["version"] = CONFIG_VERSION
 
     def _sanitize(self) -> None:

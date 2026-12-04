@@ -11,7 +11,7 @@ import time
 from collections import deque
 
 from qdeck_config import ConfigStore, curve_speed
-from qdeck_data import Log, data_dir, find_asset, script_dir
+from qdeck_data import Log, app_data_dir, resource_dir, script_dir
 from qdeck_diagnostics import recent_acpi_events
 from qdeck_ec_trace import ec_activity
 from qdeck_hardware import (
@@ -31,7 +31,7 @@ class ECController:
 
     #: ★ 允许写入的寄存器白名单（大写）★
     #: EC 比 BIOS 更底层，写错别的地址可能造成不可预期的后果。
-    #: 只放风扇控制相关的三个，任何其它地址一律在 _run_probe 里被拦掉。
+    #: 保留 Tk 自检使用的旧常量。实际写入只接受两路风扇寄存器。
     ALLOWED_WRITE_REGS = frozenset({"0X2C", "0X2D", "0XFF"})
 
     # NBFC 可能以退出码 0 报告缺少程序集，先校验同目录的依赖。
@@ -113,34 +113,24 @@ class ECController:
             missing.append("Plugins/OpenHardwareMonitorLib.dll")
         return missing
 
-    def _candidates(self) -> list:
+    def _candidates(self) -> list[str]:
         """按优先级列出候选 ec-probe.exe。
 
-        先用用户指定路径，再查找已安装的 NBFC 和随包提供的副本。
+        优先使用用户指定路径和随包副本，已安装的 NBFC 作为备用。
         选择工具前会检查同目录的运行依赖。
         """
-        out = []
-        env = os.environ.get("FANCONTROL_EC_PROBE", "").strip()
-        if env:
-            out.append(env)
-        cfg_exe = self.cfg.get("control", "ec_probe", default="") or ""
-        if cfg_exe:
-            out.append(cfg_exe)
-        out += [
-            r"C:\Program Files (x86)\NoteBook FanControl\ec-probe.exe",
-            r"C:\Program Files\NoteBook FanControl\ec-probe.exe",
-        ]
-        # 其它位置的兜底（含打包进 _MEIPASS 的那份）
-        # 注意别再写死开发机路径（形如 <盘>:\<你的目录>）：换台电脑、换个盘符就变成
-        # 一条永远不存在的候选，只会拖慢启动。find_asset 已经把
-        # data / 程序目录 / 数据目录都覆盖了。
-        for p in (find_asset("ec-probe.exe"),
-                  os.path.join(script_dir(), "ec-probe.exe"),
-                  os.path.join(script_dir(), "data", "ec-probe.exe"),
-                  os.path.join(data_dir(), "ec-probe.exe")):
-            if p:
-                out.append(p)
-        return out
+        program = script_dir()
+        overrides = (os.environ.get("FANCONTROL_EC_PROBE", ""), self.cfg.get("control", "ec_probe"))
+        paths = [os.path.join(program, os.path.expandvars(value.strip().strip('"')))
+                 for value in overrides if isinstance(value, str) and value.strip()]
+        resource = resource_dir()
+        paths.extend(os.path.join(folder, "ec-probe.exe") for folder in (
+            os.path.join(resource, "data"), resource, os.path.join(program, "data"), program, app_data_dir(),
+        ))
+        for key in ("ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"):
+            if folder := os.environ.get(key):
+                paths.append(os.path.join(folder, "NoteBook FanControl", "ec-probe.exe"))
+        return paths
 
     def _resolve_probe(self) -> None:
         """挑一个依赖齐全的 ec-probe；并单独记一个“能跑但缺依赖”的兜底。"""
@@ -149,7 +139,8 @@ class ECController:
         for cand in self._candidates():
             if not cand:
                 continue
-            key = os.path.normcase(os.path.abspath(cand))
+            cand = os.path.abspath(cand)
+            key = os.path.normcase(cand)
             if key in seen or not os.path.isfile(cand):
                 continue
             seen.add(key)
@@ -176,27 +167,16 @@ class ECController:
         missing = self._sibling_report(self.exe)
         if missing:
             return False, f"ec-probe 缺少运行依赖：{', '.join(missing)}"
-        if self.profile.register_firmware_identity:
-            if not is_admin():
-                self.needs_admin = True
-                return False, "跟随曲线需要管理员权限"
-            for reg in (self.REG_CPU, self.REG_GPU):
-                reading = self._read_reg_verified(reg, source="启动自检")
-                if not ec_is_auto(reading) and parse_ec_pct(reading) is None:
-                    return False, f"风扇寄存器 {reg} 读回未通过，仅监控"
-            return True, "ec-probe 双风扇读回正常"
-        ok, out = self._run_probe(["read", self.REG_CPU], timeout=8, source="启动自检")
-        text = out.strip()
-        low = text.lower()
-        if "740" in text or "需要提升" in text or "requires elevation" in low:
+        if not is_admin():
             self.needs_admin = True
-            return True, "需要管理员权限（未提权，暂时只读）"
-        if not ok or not text or self._probe_error(text):
-            failure = text or "ec-probe 无输出"
-            self._record_probe_failure("读取", self.REG_CPU, "启动自检", failure)
-            return False, self.last_error
-        self.probe_value = text.splitlines()[0][:40]
-        return True, f"读取正常（0x2C={self.probe_value}）"
+            return False, "跟随曲线需要管理员权限"
+        for reg in (self.REG_CPU, self.REG_GPU):
+            reading = self._read_reg_verified(reg, source="启动自检")
+            if not ec_is_auto(reading) and parse_ec_pct(reading) is None:
+                return False, f"风扇寄存器 {reg} 读回未通过，仅监控"
+            if reg == self.REG_CPU:
+                self.probe_value = reading[:40]
+        return True, "ec-probe 双风扇读回正常"
 
     # ------------------------------------------------------------------
     @property
@@ -204,7 +184,8 @@ class ECController:
         d = self.cfg.data
         control = d["control"]
         return (self.simulated or not self.profile.has_fan_control or bool(control.get("dry_run"))
-                or (self.profile.requires_session_arm and (not self.session_armed or self._stop_writes.is_set()))
+                or self._stop_writes.is_set()
+                or (self.profile.requires_session_arm and not self.session_armed)
                 or not bool(control.get("write_enabled", True)))
 
     @property
@@ -219,10 +200,12 @@ class ECController:
                 and not self._stop_writes.is_set())
 
     def set_session_follow(self, enabled):
-        if enabled and self.profile.register_firmware_identity and _proc_paths(self.OEM_PROCESSES):
+        if enabled and self.profile.fan_register_control and _proc_paths(self.OEM_PROCESSES):
             self.probe_msg = "请先退出官方控制台再启用跟随曲线"
             return False
         self.session_armed = bool(enabled and self.can_control)
+        if self.session_armed and self.profile.fan_register_control:
+            self.probe_msg = "ec-probe 双风扇读回正常"
         return self.session_armed
 
     @property
@@ -263,18 +246,14 @@ class ECController:
             return False, "拒绝：只允许 read/write"
         if verb == "write":
             reg = args[1].upper() if len(args) > 1 else ""
-            if self.profile.register_firmware_identity and (
-                    not self.probe_ok or reg not in (self.REG_CPU.upper(), self.REG_GPU.upper())):
-                return False, "风扇寄存器未通过自检或超出档案范围"
-            if reg not in self.ALLOWED_WRITE_REGS:
+            if reg not in (self.REG_CPU.upper(), self.REG_GPU.upper()):
                 self.last_error = f"拒绝写入未授权寄存器 {reg}"
-                Log.write(f"[ec] ★ 拦截 ★ {self.last_error}（只允许 "
-                          f"{'/'.join(sorted(self.ALLOWED_WRITE_REGS))}）")
+                Log.write(f"[ec] {self.last_error}")
                 return False, self.last_error
-            restoring = (allow_in_dry and len(args) == 3
-                         and reg in (self.REG_CPU.upper(), self.REG_GPU.upper())
-                         and args[2].lower() == "0xff")
-            if (self.dry_run or self._stop_writes.is_set()) and not restoring:
+            if not self.probe_ok:
+                return False, "风扇寄存器未通过自检"
+            restoring = allow_in_dry and len(args) == 3 and args[2].lower() == "0xff"
+            if self.dry_run and not restoring:
                 # 只读监控：默认一个字节都不写
                 self._blocked_writes += 1
                 Log.write(f"[ec] ★ 拦截 ★ 当前状态拒绝写入 {reg} "
@@ -388,21 +367,10 @@ class ECController:
             return abs(d) >= thr
 
         now = time.monotonic()
-        if not force or self.profile.requires_session_arm:
-            _gap = float(self.cfg.get("control", "ec_write_min_gap_s",
-                                      default=2.5) or 0)
-            if self.profile.requires_session_arm:
-                _gap = max(_gap, 4.0)
-
-            # 连续两次写入失败后，自动写入退避 30 秒。
-            _fails = getattr(self, "_consec_fail", 0)
-            _last_fail = getattr(self, "_last_fail_at", 0.0)
-            if _fails >= 2 and now - _last_fail < 30.0:
-                return True
-
-            last_write = getattr(self, "_last_write_at", None)
-            if last_write is not None and now - last_write < _gap:
-                return True
+        gap = max(4.0, float(self.cfg.get("control", "ec_write_min_gap_s", default=2.5) or 0))
+        last_write = getattr(self, "_last_write_at", None)
+        if last_write is not None and now - last_write < gap:
+            return True
         # 按各通道最后成功的值判定。相同目标无需额外访问固件。
         dead = int(self.cfg.get("control", "hysteresis_pct", default=3) or 3)
         _lc, _lg = self.last_written
@@ -414,48 +382,29 @@ class ECController:
         if self.profile.uses_native_fan_control:
             return self._apply_native(cpu_pct if need_cpu else _lc, gpu_pct if need_gpu else _lg, source)
 
-        verify_registers = self.profile.register_firmware_identity is not None
-        if verify_registers and _proc_paths(self.OEM_PROCESSES):
-            return self._fan_control_failure(source, "检测到官方控制台正在运行")
-        ok_cpu = True
-        ok_gpu = True
-        if need_cpu:
-            ok_cpu = self._write_reg(self.REG_CPU, cpu_pct, source)
-            if ok_cpu and need_gpu:
-                try:
-                    time.sleep(0.15)
-                except Exception:
-                    pass
-        if need_gpu and (ok_cpu or not verify_registers):
-            ok_gpu = self._write_reg(self.REG_GPU, gpu_pct, source)
-        if verify_registers:
-            if not (ok_cpu and ok_gpu):
+        if _proc_paths(self.OEM_PROCESSES):
+            message = "请先退出官方控制台再启用跟随曲线"
+            if self.restore_required:
+                return self._fan_control_failure(source, message)
+            self.probe_msg = message
+            self.cfg.set(True, "control", "dry_run")
+            return False
+        targets = ((need_cpu, self.REG_CPU, cpu_pct), (need_gpu, self.REG_GPU, gpu_pct))
+        for needed, reg, speed in targets:
+            if needed and not self._write_reg(reg, speed, source):
                 return self._fan_control_failure(source, self.last_error or "风扇命令写入失败")
-            for needed, reg, speed in ((need_cpu, self.REG_CPU, cpu_pct), (need_gpu, self.REG_GPU, gpu_pct)):
-                if needed and parse_ec_pct(self._read_reg_verified(reg, source="写入确认")) != speed:
-                    return self._fan_control_failure(source, f"风扇寄存器 {reg} 写入值未确认")
+            if needed and reg == self.REG_CPU and need_gpu:
+                time.sleep(0.15)
+        for needed, reg, speed in targets:
+            if needed and parse_ec_pct(self._read_reg_verified(reg, source="写入确认")) != speed:
+                return self._fan_control_failure(source, f"风扇寄存器 {reg} 写入值未确认")
         self._last_write_at = time.monotonic()
-        # 连续失败计数（用于上面的退避）；成功率由 _write_reg 自己记
-        if ok_cpu and ok_gpu:
-            self._consec_fail = 0
-        else:
-            self._consec_fail = getattr(self, "_consec_fail", 0) + 1
-            self._last_fail_at = time.monotonic()
-        # 各通道独立保留最后一次成功写入的值和方向。
-        if ok_cpu and need_cpu and _lc is not None and cpu_pct != _lc:
+        if need_cpu and _lc is not None and cpu_pct != _lc:
             self._dir_cpu = 1 if cpu_pct > _lc else -1
-        if ok_gpu and need_gpu and _lg is not None and gpu_pct != _lg:
+        if need_gpu and _lg is not None and gpu_pct != _lg:
             self._dir_gpu = 1 if gpu_pct > _lg else -1
-        if ok_cpu and need_cpu:
-            _lc = cpu_pct
-        if ok_gpu and need_gpu:
-            _lg = gpu_pct
-        self.last_written = (_lc, _lg)
-        if ok_cpu and ok_gpu:
-            return True
-        if not ok_cpu and not ok_gpu:
-            self.last_error = self.last_error or "两个寄存器写入都失败"
-        return False
+        self.last_written = (cpu_pct if need_cpu else _lc, gpu_pct if need_gpu else _lg)
+        return True
 
     def _apply_native(self, cpu_pct, gpu_pct, source):
         if _proc_paths(self.OEM_PROCESSES):
@@ -487,6 +436,8 @@ class ECController:
         channel = "WMI 风扇控制" if self.profile.uses_native_fan_control else "ec-probe 风扇控制"
         self._record_probe_failure(operation, channel, source, message)
         self.stop_writes()
+        if self.profile.fan_register_control:
+            self.cfg.set(True, "control", "dry_run")
         restored = self._restore_auto_locked(False)
         self.probe_msg = f"{message} · {'已停止接管' if restored else '自动调度未确认'}"
         return False
@@ -494,7 +445,7 @@ class ECController:
     def firmware_sample_failed(self):
         with self._control_lock:
             if self.restore_required and not self._stop_writes.is_set():
-                self._fan_control_failure("采样保护", "固件温度回帧失效", operation="读取")
+                self._fan_control_failure("采样保护", "CPU 或 GPU 温度读取失败", operation="读取")
 
     def stop_writes(self) -> None:
         self._stop_writes.set()
@@ -576,15 +527,16 @@ def parse_ec_pct(raw: str):
     text = str(raw).strip()
     if not text:
         return None
-    m = re.search(r"\(0x([0-9A-Fa-f]{1,2})\)", text)
-    if m:
-        val = int(m.group(1), 16)
-    else:
-        m2 = re.search(r"\b(\d{1,3})\b", text)
-        if not m2:
+    formatted = re.fullmatch(r"(\d{1,3})\s*\(0x([0-9a-f]{1,2})\)", text, re.I)
+    if formatted:
+        val = int(formatted[2], 16)
+        if val != int(formatted[1]):
             return None
-        val = int(m2.group(1))
-    if val >= 255:          # 0xFF = 自动控制，没有明确转速
+    elif re.fullmatch(r"0x[0-9a-f]{1,2}", text, re.I):
+        val = int(text, 16)
+    elif re.fullmatch(r"\d{1,3}", text):
+        val = int(text)
+    else:
         return None
     return val if 0 <= val <= 100 else None
 
@@ -659,9 +611,10 @@ class ControlWorker:
         self.status = "正在加载传感器…"
         self.sensors = build_sensors(self.use_sim, native=self.ec.native)
         self.status = self.sensors.name if self.sensors.available else "传感器不可用"
+        guarded = self.ec.native is not None or self.ec.profile.fan_register_control
         misses = 0
         while self.running:
-            interval = max(self.ec.profile.default_poll_ms / 1000.0 if self.ec.native else 0.5,
+            interval = max(self.ec.profile.default_poll_ms / 1000.0 if guarded else 0.5,
                            self.cfg.get("control", "poll_ms", default=5000) / 1000.0)
             try:
                 if isinstance(self.sensors, SensorsProxy):
@@ -671,19 +624,21 @@ class ControlWorker:
                     fan_rpm1 = fan_rpm2 = fan_rpm3 = None
                 cpu_fan = gpu_fan = None
                 temps_ready = cpu is not None and gpu is not None
+                control_temps_ready = temps_ready and (not self.ec.native or
+                                                       self.sensors.firmware_temperatures_ready)
                 if temps_ready:
                     misses = 0
                     cc, gc = self.curves()
                     cpu_fan = curve_speed(cc, cpu)
                     gpu_fan = curve_speed(gc, gpu)
-                    if self.running and self.cfg.get("control", "auto_apply", default=True):
+                    if control_temps_ready and self.running and self.cfg.get("control", "auto_apply", default=True):
                         self.ec.apply(cpu_fan or 0, gpu_fan or 0, source="auto")
                 else:
-                    if self.ec.native:
-                        self.ec.firmware_sample_failed()
                     misses += 1
                     if misses in (10, 60):
                         Log.write(f"[worker] 温度读取失败 {misses} 次 (cpu={cpu}, gpu={gpu})")
+                if guarded and not control_temps_ready:
+                    self.ec.firmware_sample_failed()
 
                 # 跟随曲线使用最近成功写入的值。仅在只读监控显式开启时轮询寄存器。
                 dry_run = self.ec.dry_run

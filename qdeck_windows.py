@@ -1325,43 +1325,57 @@ try {
     $operation = $env:QDECK_TASK_OPERATION
     $program = $env:QDECK_TASK_PROGRAM
     $arguments = $env:QDECK_TASK_ARGUMENTS
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $sid = $identity.User.Value
     $service = New-Object -ComObject Schedule.Service
     $service.Connect()
     $root = $service.GetFolder('\')
     $task = Read-Task
 
     if ($task) {
-        $definition = $task.Definition
-        $principal = $definition.Principal.UserId
+        $xml = [xml]$task.Xml
+        $ns = [Xml.XmlNamespaceManager]::new($xml.NameTable)
+        $ns.AddNamespace('task', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+        $principal = ([string]$xml.SelectSingleNode('/task:Task/task:Principals/task:Principal/task:UserId', $ns).InnerText).Trim()
+        if ($principal -eq $identity.Name) { $principal = $sid }
+        if ($principal.StartsWith('.\')) { $principal = $env:COMPUTERNAME + $principal.Substring(1) }
         if ($principal -and $principal -ne $sid -and $principal -notlike 'S-1-*') {
             try {
                 $principal = ([Security.Principal.NTAccount]$principal).Translate(
                     [Security.Principal.SecurityIdentifier]).Value
             } catch [Security.Principal.IdentityNotMappedException] {}
         }
-        $actions = $definition.Actions
-        if ($principal -ne $sid -or $actions.Count -ne 1 -or $actions.Item(1).Type -ne 0) {
-            'conflict'
+        if ($principal -ne $sid) {
+            'conflict account'
             return
         }
-        $action = $actions.Item(1)
-        $savedPath = ([string]$action.Path).Replace('\"', '"').Trim('"')
+        $actions = $xml.SelectNodes('/task:Task/task:Actions/*', $ns)
+        if ($actions.Count -ne 1 -or $actions[0].LocalName -ne 'Exec') {
+            'conflict actions'
+            return
+        }
+        $action = $actions[0]
+        $savedPath = [Environment]::ExpandEnvironmentVariables(([string]$action.Command).Replace('\"', '"').Trim().Trim('"'))
+        if ($savedPath -match '^[a-z]:[\\/]') { $savedPath = [IO.Path]::GetFullPath($savedPath) }
         $savedArgs = [string]$action.Arguments
         $filename = [IO.Path]::GetFileName($savedPath)
         $current = $savedPath -eq $program -and $savedArgs -eq $arguments
         $oldSource = $filename -match '^pythonw?\.exe$' -and
             $savedArgs -match '(^|[\\/])(?:fan_control|qdeck_520)\.py"?(?:\s|$)'
         if (!$current -and $filename -ne 'QDeck.exe' -and !$oldSource) {
-            'conflict'
+            'conflict command'
             return
         }
     }
 
     if ($operation -eq 'disable') {
-        if ($task) { [void]$root.DeleteTask($name, 0) }
-        if (Read-Task) { throw 'Scheduled task still exists.' }
-        'missing'
+        if ($task) {
+            $task.Enabled = $false
+            if ((Read-Task).Enabled) { throw 'Scheduled task is still enabled.' }
+            'disabled'
+        } else {
+            'missing'
+        }
     } elseif ($operation -eq 'enable') {
         $definition = $service.NewTask(0)
         $definition.RegistrationInfo.Description = 'QDeck'
@@ -1387,6 +1401,9 @@ try {
         'missing'
     } elseif (!$task.Enabled) {
         'disabled'
+    } elseif ($filename -eq 'QDeck.exe' -and $savedPath -match '^[a-z]:[\\/]' -and
+              !(Test-Path -LiteralPath $savedPath -PathType Leaf)) {
+        'stale'
     } elseif (!$current) {
         'outdated'
     } else {
@@ -1400,14 +1417,22 @@ try {
 
 
 def qdeck_startup(program: str, arguments: str, operation: str = "query") -> tuple[str, str]:
-    if operation != "query" and not is_admin():
+    if operation == "enable" and not is_admin():
         return "error", "请以管理员身份运行 QDeck 后重试"
     env = os.environ.copy()
     env.update(QDECK_TASK=APP_ID, QDECK_TASK_PROGRAM=program, QDECK_TASK_ARGUMENTS=arguments,
                QDECK_TASK_OPERATION=operation)
     rc, output = _run_powershell_quiet(_QDECK_TASK_SCRIPT, timeout=15, env=env)
     status = output.strip()
-    if not rc and status in {"enabled", "disabled", "missing", "outdated", "conflict"}:
+    conflicts = {
+        "conflict account": "无法确认同名任务由当前 Windows 账户运行，请查看任务的「常规」页。",
+        "conflict actions": "同名任务的操作不是单一的「启动程序」，请查看任务的「操作」页。",
+        "conflict command": "同名任务的启动命令无法识别为 QDeck，请查看任务的「操作」页。",
+    }
+    if not rc and status in conflicts:
+        Log.write(f"[startup] QDeck {operation}: {status}")
+        return "conflict", conflicts[status]
+    if not rc and status in {"enabled", "disabled", "missing", "outdated", "stale"}:
         return status, ""
     Log.write(f"[startup] QDeck {operation}: {status or '无响应'}（退出码 {rc}）")
     if status.startswith("error 80070005 "):

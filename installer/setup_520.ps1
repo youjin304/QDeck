@@ -1,23 +1,21 @@
-param([switch]$Uninstall)
+param([switch]$Uninstall, [switch]$Update)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$version = '5.35.3'
+$version = '5.35.4'
 $name = "QDeck $version"
 # Reuse the previous install path and registry key for in-place upgrades.
-$root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\QDeck 5.20 Preview'
-$exe = Join-Path $root 'QDeck.exe'
-$script = Join-Path $root 'Uninstall.ps1'
+$programs = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs'
+$defaultRoot = Join-Path $programs 'QDeck 5.20 Preview'
 $sourceScript = $PSCommandPath
 $payload = Join-Path $PSScriptRoot 'QDeck.zip'
 $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\QDeck520Preview'
 $startMenu = [Environment]::GetFolderPath('Programs')
 $shortcut = Join-Path $startMenu "$name.lnk"
 $previousShortcut = Join-Path $startMenu 'QDeck 5.20 Preview.lnk'
-$programs = Split-Path -Parent $root
 $legacyKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\QDeck'
 $legacyDefault = Join-Path $programs 'QDeck'
 $dataHome = Join-Path $env:APPDATA 'QDeck'
@@ -43,6 +41,31 @@ function Test-PlainPath([string]$path, [bool]$directory) {
         $item = if ($item.PSIsContainer) { $item.Parent } else { $item.Directory }
     }
     return $true
+}
+
+function Set-InstallLocation([string]$path) {
+    $destination = Get-FullLocalPath $path
+    if (!$destination -or !(Split-Path -Parent $destination) -or
+        (Test-OverlappingPaths $destination $dataHome)) {
+        throw '请选择有效的本地程序安装目录。'
+    }
+    $pointer = Join-Path $dataHome 'data_location.txt'
+    if ((Test-Path -LiteralPath $pointer -PathType Leaf) -and
+        (Test-OverlappingPaths $destination (Get-Content -LiteralPath $pointer -Encoding UTF8 -TotalCount 1))) {
+        throw '程序安装目录不能和 QDeck 数据目录重叠。'
+    }
+    $script:root = $destination
+    $script:exe = Join-Path $destination 'QDeck.exe'
+    $script:script = Join-Path $destination 'Uninstall.ps1'
+}
+
+$registeredRoot = (Get-ItemProperty -LiteralPath $registry -ErrorAction SilentlyContinue).InstallLocation
+if ($Uninstall) {
+    Set-InstallLocation $PSScriptRoot
+} elseif (Get-FullLocalPath $registeredRoot) {
+    Set-InstallLocation $registeredRoot
+} else {
+    Set-InstallLocation $defaultRoot
 }
 
 function Get-LegacyInstall {
@@ -77,19 +100,37 @@ function Get-LegacyInstall {
     }
 }
 
+function Read-QDeckTask {
+    $queryErrors = @()
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName 'QDeck' -ErrorAction SilentlyContinue -ErrorVariable queryErrors
+    if ($queryErrors | Where-Object { $_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound*' }) {
+        throw '无法读取 QDeck 开机自启任务。'
+    }
+    return $task
+}
+
+function Remove-InstallationTask([string]$program) {
+    $task = Read-QDeckTask
+    $actions = @($task.Actions)
+    if (!$task -or $actions.Count -ne 1) { return }
+    $command = [Environment]::ExpandEnvironmentVariables(([string]$actions[0].Execute).Trim().Trim('"'))
+    if ((Get-FullLocalPath $command) -ne $program) { return }
+
+    $user = ([string]$task.Principal.UserId).Trim()
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($user -ne $identity.User.Value -and $user -ne $identity.Name) {
+        try {
+            $sid = ([Security.Principal.NTAccount]$user).Translate([Security.Principal.SecurityIdentifier])
+        } catch { throw '无法确认 QDeck 自启任务的账户。' }
+        if ($sid.Value -ne $identity.User.Value) { throw 'QDeck 自启任务由另一个 Windows 账户运行。' }
+    }
+    Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
+    if (Read-QDeckTask) { throw '无法确认已移除 QDeck 开机自启任务。' }
+}
+
 function Remove-LegacyEntries($legacy) {
     $problems = [Collections.Generic.List[string]]::new()
-    try {
-        $queryErrors = @()
-        $task = Get-ScheduledTask -TaskPath '\' -TaskName 'QDeck' -ErrorAction SilentlyContinue -ErrorVariable queryErrors
-        if ($queryErrors | Where-Object { $_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound*' }) {
-            throw '无法读取计划任务。'
-        }
-        if ($task -and @($task.Actions).Count -eq 1 -and
-            (Get-FullLocalPath ($task.Actions[0].Execute.Trim('"'))) -eq $legacy.Program) {
-            Unregister-ScheduledTask -InputObject $task -Confirm:$false
-        }
-    } catch { $problems.Add('开机自启任务') }
+    try { Remove-InstallationTask $legacy.Program } catch { $problems.Add('开机自启任务') }
     try {
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         $command = (Get-ItemProperty -LiteralPath $runKey -Name QDeck -ErrorAction SilentlyContinue).QDeck
@@ -190,6 +231,11 @@ function Assert-InstallDirectory([string]$path, [string]$parent) {
     if ($item -and (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
         throw '安装目录不可用。'
     }
+    for ($ancestor = $parent; $ancestor; $ancestor = Split-Path -Parent $ancestor) {
+        if ((Test-Path -LiteralPath $ancestor) -and !(Test-PlainPath $ancestor $true)) {
+            throw '安装目录的上级路径不可用。'
+        }
+    }
 }
 
 function Assert-AppStopped([string]$directory, [string]$appName = 'QDeck') {
@@ -206,10 +252,10 @@ function Assert-AppStopped([string]$directory, [string]$appName = 'QDeck') {
 
 function Install-Bundle([string]$zip, [string]$destination, [string]$uninstaller) {
     $parent = Split-Path -Parent $destination
-    New-Item -ItemType Directory -Path $parent -Force | Out-Null
     $stage = Join-Path $parent ('.qdeck-stage-' + [Guid]::NewGuid().ToString('N'))
     $backup = Join-Path $parent ('.qdeck-backup-' + [Guid]::NewGuid().ToString('N'))
     foreach ($path in @($destination, $stage, $backup)) { Assert-InstallDirectory $path $parent }
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
     Assert-AppStopped $destination
     try {
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $stage)
@@ -219,9 +265,10 @@ function Install-Bundle([string]$zip, [string]$destination, [string]$uninstaller
         }
         Copy-Item -LiteralPath $uninstaller -Destination (Join-Path $stage 'Uninstall.ps1')
         if (Test-Path -LiteralPath $destination) {
-            if (!(Test-Path -LiteralPath (Join-Path $destination 'Uninstall.ps1') -PathType Leaf)) {
-                throw '安装目录已被其他文件占用。'
+            if (!(Test-CurrentInstall) -and (Get-ChildItem -LiteralPath $destination -Force | Select-Object -First 1)) {
+                throw '请选择空文件夹或当前 QDeck 安装目录。'
             }
+            Assert-InstallFilesReady $destination
             Move-Item -LiteralPath $destination -Destination $backup
         }
         try {
@@ -250,8 +297,23 @@ function Test-CurrentInstall {
     if (!(Test-PlainPath $script $false)) { return $false }
     try {
         $body = Get-Content -LiteralPath $script -Raw
-        return $body.Contains('param([switch]$Uninstall)') -and $body.Contains('\Uninstall\QDeck520Preview')
+        return $body.StartsWith('param([switch]$Uninstall') -and $body.Contains('\Uninstall\QDeck520Preview')
     } catch { return $false }
+}
+
+function Assert-InstallFilesReady([string]$directory) {
+    foreach ($item in Get-ChildItem -LiteralPath $directory -Recurse -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "安装目录内存在重解析点。`r`n$($item.FullName)"
+        }
+        if ($item.PSIsContainer) { continue }
+        try {
+            $handle = [IO.File]::Open($item.FullName, 'Open', 'Read', 'None')
+            $handle.Dispose()
+        } catch {
+            throw "无法访问安装文件。请先退出 QDeck 和正在使用该文件的程序，再重试。`r`n$($item.FullName)"
+        }
+    }
 }
 
 function Remove-PreviousShortcut {
@@ -264,20 +326,82 @@ function Remove-PreviousShortcut {
     } catch { }
 }
 
+function Install-SelectedBundle([bool]$upgrading) {
+    $oldRecord = Get-ItemProperty -LiteralPath $registry -ErrorAction SilentlyContinue
+    Install-Bundle $payload $root $sourceScript
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($shortcut)
+    $link.TargetPath = $exe
+    $link.WorkingDirectory = $root
+    $link.Save()
+    New-Item -Path $registry -Force | Out-Null
+    $settings = @{
+        DisplayName = $name
+        DisplayVersion = $version
+        DisplayIcon = $exe
+        InstallLocation = $root
+        UninstallString = ('powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $script + '" -Uninstall')
+    }
+    foreach ($key in $settings.Keys) { Set-ItemProperty -Path $registry -Name $key -Value $settings[$key] }
+    Remove-PreviousShortcut
+    if ($upgrading -and (Get-FullLocalPath $oldRecord.InstallLocation) -eq $root -and
+        $oldRecord.DisplayName -match '^QDeck \d+(\.\d+)+$' -and $oldRecord.DisplayName -ne $name) {
+        $oldLink = Join-Path $startMenu "$($oldRecord.DisplayName).lnk"
+        if ((Test-PlainPath $oldLink $false) -and
+            (Get-FullLocalPath ($shell.CreateShortcut($oldLink).TargetPath)) -eq $exe) {
+            Remove-Item -LiteralPath $oldLink -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (!$upgrading) {
+        try { Remove-InstallationTask $exe } catch {
+            Show-Message ("安装完成，但同目录的旧开机自启任务未能清理。`r`n" + $_.Exception.Message) 'Warning'
+        }
+    }
+}
+
+function Open-InstalledQDeck {
+    try {
+        Start-Process -FilePath $exe -WorkingDirectory $root
+    } catch {
+        Show-Message '安装完成。请从开始菜单打开 QDeck。' 'Information'
+    }
+}
+
 function Invoke-CurrentUninstall([Windows.Forms.IWin32Window]$owner = $null) {
     if (!(Test-CurrentInstall)) { return $false }
     $confirm = [Windows.Forms.MessageBox]::Show(
         $owner, '卸载当前安装的 QDeck？配置和日志将保留。', $name, 'YesNo', 'Question', 'Button2')
     if ($confirm -ne 'Yes') { return $false }
     try {
-        Assert-InstallDirectory $root $programs
+        $parent = Split-Path -Parent $root
+        $retired = Join-Path $parent ('.qdeck-uninstall-' + [Guid]::NewGuid().ToString('N'))
+        Assert-InstallDirectory $root $parent
+        Assert-InstallDirectory $retired $parent
         if (!(Test-CurrentInstall)) { throw '安装目录已变更。' }
         Assert-AppStopped $root
-        Remove-Item -LiteralPath $root -Recurse -Force
-        Remove-Item -LiteralPath $shortcut -Force -ErrorAction SilentlyContinue
+        Assert-InstallFilesReady $root
+        [IO.Directory]::Move($root, $retired)
+        $pending = @()
+        try { Remove-InstallationTask $exe } catch { $pending += "开机自启任务仍需处理。$($_.Exception.Message)" }
+        $record = Get-ItemProperty -LiteralPath $registry -ErrorAction SilentlyContinue
+        if ((Get-FullLocalPath $record.InstallLocation) -eq $root) {
+            $registeredLink = Join-Path $startMenu "$($record.DisplayName).lnk"
+            if ((Split-Path -Parent $registeredLink) -eq $startMenu) {
+                Remove-Item -LiteralPath $registeredLink -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $registry -Force -ErrorAction SilentlyContinue
+        }
         Remove-PreviousShortcut
-        Remove-Item -LiteralPath $registry -Force -ErrorAction SilentlyContinue
-        Show-Message 'QDeck 已卸载。'
+        try {
+            Remove-Item -LiteralPath $retired -Recurse -Force
+        } catch {
+            $pending += "以下目录还有文件待清理：`r`n$retired"
+        }
+        if ($pending.Count) {
+            Show-Message ("QDeck 已卸载。`r`n" + ($pending -join "`r`n")) 'Warning'
+        } else {
+            Show-Message 'QDeck 已卸载。'
+        }
         return $true
     } catch {
         Show-Message ('卸载失败。' + [Environment]::NewLine + $_.Exception.Message) 'Error'
@@ -297,6 +421,22 @@ if ($Uninstall) {
 if (!(Test-Path -LiteralPath $payload -PathType Leaf)) {
     Show-Message '安装包缺少 QDeck.zip。' 'Error'
     exit 1
+}
+
+if ($Update) {
+    try {
+        $record = Get-ItemProperty -LiteralPath $registry -ErrorAction Stop
+        if (!(Test-CurrentInstall) -or (Get-FullLocalPath $record.InstallLocation) -ne $root -or
+            [version]$version -le [version]$record.DisplayVersion) {
+            throw '没有找到可原地升级的旧版 QDeck。'
+        }
+        Install-SelectedBundle $true
+        Open-InstalledQDeck
+    } catch {
+        Show-Message ("更新未完成。`r`n" + $_.Exception.Message) 'Error'
+        exit 1
+    }
+    exit
 }
 
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -322,9 +462,14 @@ $header.Height = 66
 $window.Controls.Add($header)
 
 $detail = New-Object Windows.Forms.Label
-$detail.Text = "安装到当前用户的独立目录。`r`n$root"
-$detail.SetBounds(20, 88, 500, 60)
+$detail.Text = "程序安装位置`r`n$root"
+$detail.SetBounds(20, 88, 390, 60)
 $window.Controls.Add($detail)
+
+$browse = New-Object Windows.Forms.Button
+$browse.Text = '更改位置…'
+$browse.SetBounds(420, 99, 100, 30)
+$window.Controls.Add($browse)
 
 $status = New-Object Windows.Forms.Label
 $status.SetBounds(20, 238, 500, 29)
@@ -371,15 +516,36 @@ $window.Controls.Add($cancel)
 $window.CancelButton = $cancel
 
 $install = New-Object Windows.Forms.Button
-$install.Text = '安装'
+$install.Text = if (Test-CurrentInstall) { '更新 / 修复' } else { '安装' }
 $install.SetBounds(315, 278, 97, 32)
 $window.Controls.Add($install)
 $window.AcceptButton = $install
+
+$browse.Add_Click({
+    $picker = New-Object Windows.Forms.FolderBrowserDialog
+    try {
+        $picker.Description = '选择 QDeck 的程序安装文件夹。'
+        $picker.SelectedPath = $root
+        if ($picker.ShowDialog($window) -eq 'OK') {
+            Set-InstallLocation $picker.SelectedPath
+            $detail.Text = "程序安装位置`r`n$root"
+            $install.Enabled = $true
+            $uninstallButton.Enabled = Test-CurrentInstall
+            $install.Text = if ($uninstallButton.Enabled) { '更新 / 修复' } else { '安装' }
+            Update-LegacyPanel
+        }
+    } catch {
+        Show-Message $_.Exception.Message 'Warning'
+    } finally {
+        $picker.Dispose()
+    }
+})
 
 $uninstallButton.Add_Click({
     if (Invoke-CurrentUninstall $window) {
         $status.Text = 'QDeck 已卸载。'
         $install.Enabled = $true
+        $install.Text = '安装'
         $cancel.Text = '关闭'
     }
     $uninstallButton.Enabled = Test-CurrentInstall
@@ -415,24 +581,9 @@ $install.Add_Click({
     $status.Text = '正在安装…'
     $status.Refresh()
     try {
-        Install-Bundle $payload $root $sourceScript
-        $shell = New-Object -ComObject WScript.Shell
-        $link = $shell.CreateShortcut($shortcut)
-        $link.TargetPath = $exe
-        $link.WorkingDirectory = $root
-        $link.Save()
-        New-Item -Path $registry -Force | Out-Null
-        $settings = @{
-            DisplayName = $name
-            DisplayVersion = $version
-            DisplayIcon = $exe
-            InstallLocation = $root
-            UninstallString = ('powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $script + '" -Uninstall')
-        }
-        foreach ($key in $settings.Keys) { Set-ItemProperty -Path $registry -Name $key -Value $settings[$key] }
-        Remove-PreviousShortcut
-        $status.Text = '安装完成。可以从开始菜单打开 QDeck。'
-        $cancel.Text = '完成'
+        Install-SelectedBundle (Test-CurrentInstall)
+        $window.Close()
+        Open-InstalledQDeck
     } catch {
         $status.Text = '安装未完成。'
         Show-Message $_.Exception.Message 'Error'

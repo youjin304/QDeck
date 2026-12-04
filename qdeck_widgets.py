@@ -295,8 +295,15 @@ class Navigation(QWidget):
     def select(self, button):
         if self.selected is button and self.indicator.geometry() == button.geometry():
             return
+        previous = self.selected
+        if previous is not button:
+            if previous is not None:
+                previous.removeEventFilter(self)
+            button.installEventFilter(self)
         self.selected = button
         self.animation.stop()
+        if not self.isVisible():
+            return
         geometry = button.geometry()
         if self.indicator.isVisible() and motion_enabled():
             self.animation.setStartValue(self.indicator.geometry())
@@ -307,13 +314,29 @@ class Navigation(QWidget):
         self.indicator.show()
         self.indicator.lower()
 
+    def _sync_indicator(self):
+        if self.selected is None:
+            return
+        geometry = self.selected.geometry()
+        if self.animation.state() != QPropertyAnimation.State.Running or self.animation.endValue() != geometry:
+            self.animation.stop()
+            self.indicator.setGeometry(geometry)
+        self.indicator.show()
+        self.indicator.lower()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_indicator()
+
+    def eventFilter(self, watched, event):
+        if watched is self.selected and self.isVisible() and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            self._sync_indicator()
+        return super().eventFilter(watched, event)
+
     def event(self, event):
         handled = super().event(event)
-        if event.type() == QEvent.Type.LayoutRequest and getattr(self, "selected", None):
-            geometry = self.selected.geometry()
-            if self.animation.state() != QPropertyAnimation.State.Running or self.animation.endValue() != geometry:
-                self.animation.stop()
-                self.indicator.setGeometry(geometry)
+        if event.type() == QEvent.Type.LayoutRequest and self.isVisible():
+            self._sync_indicator()
         return handled
 
 

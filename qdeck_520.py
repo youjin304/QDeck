@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,8 @@ import threading
 import time
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QFileSystemWatcher, QParallelAnimationGroup, QPoint, QPointF, QProcess, QPropertyAnimation,
+    QEasingCurve, QEvent, QFileSystemWatcher, QIODevice, QParallelAnimationGroup, QPoint, QPointF, QProcess,
+    QPropertyAnimation, QSaveFile,
     QRect, QRegularExpression, QSignalBlocker, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
@@ -48,7 +50,7 @@ from qdeck_widgets import (
 )
 
 
-APP_VERSION = "5.35.3"
+APP_VERSION = "5.35.4"
 TEXT_SIZES = (80, 90, 100, 110, 125, 140)
 FAN_CONTROL_UNAVAILABLE = "风扇由固件调速。当前机型的写入通道尚未验证，无法启用跟随曲线。"
 THEMES = (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"), ("custom", "自定义"))
@@ -169,6 +171,7 @@ class Window(QWidget):
     def __init__(self, cfg, options):
         super().__init__()
         self.cfg, self.options = cfg, options
+        self.update_installer = None
         self.ec = self.worker = None
         self.monitor_starting = True
         self.light_panel = None
@@ -873,6 +876,9 @@ class Window(QWidget):
         if not self.ec.can_control:
             self.curve_notice("应用曲线", "EC 通道当前不可用。")
             return
+        if self.ec.native and not getattr(self.worker.sensors, "firmware_temperatures_ready", False):
+            self.curve_notice("应用曲线", "固件温度尚未就绪。")
+            return
         sample = self.worker.latest
         age = (datetime.now() - sample["time"]).total_seconds() if sample.get("time") else float("inf")
         if not sample.get("ok") or age > max(5, 2 * self.cfg.get("control", "poll_ms") / 1000):
@@ -1329,6 +1335,11 @@ class Window(QWidget):
 
     def finish_shutdown(self, restored):
         if not restored and self.ec.restore_required:
+            if self.update_installer is not None:
+                self.update_installer = None
+                self.quitting = False
+                MessageDialog.warning(self, "更新已暂停", "风扇控制权尚未交还固件。请退出并重新打开 QDeck 后重试更新。")
+                return
             self.reveal()
             answer = MessageDialog.question(self, "风扇恢复未确认", "仍要退出 QDeck 吗？",
                                           defaultButton=MessageDialog.StandardButton.No)
@@ -1348,6 +1359,10 @@ class Window(QWidget):
                 self.ec_events.kill()
                 self.ec_events.waitForFinished(100)
         self.cfg.flush()
+        if self.update_installer is not None:
+            started, _pid = QProcess.startDetached(str(self.update_installer), ["--update-pid", str(os.getpid())])
+            if not started:
+                MessageDialog.warning(self, "更新", "安装包已下载，但无法启动安装。请从 GitHub 发布页打开安装包。")
         if self.data_destination is not None:
             self.status.setText("正在复制数据…")
 
@@ -1633,13 +1648,11 @@ class Window(QWidget):
             reason = label(FAN_CONTROL_UNAVAILABLE, "muted")
             reason.setWordWrap(True)
             box.addWidget(reason)
-        elif requires_checks:
+        else:
             follow.setEnabled(False)
             self.control_readiness = label("正在检查风扇控制通道…", "muted")
             self.control_readiness.setWordWrap(True)
             box.addWidget(self.control_readiness)
-        else:
-            box.addWidget(label("跟随曲线会接管风扇。EC 保护触发后会回到只读监控。", "muted"))
         self.update_device_controls()
         return frame
 
@@ -1649,14 +1662,18 @@ class Window(QWidget):
             self.light_apply.setVisible(ready)
             self.light_apply.setEnabled(ready and not self.light_write_pending)
             self.light_status.setText("亮度、灯效和恢复默认用于预览" if ready else "灯光预览")
-        if self.ec and self.device_profile.requires_session_arm and hasattr(self, "control_group"):
+        if self.ec and self.device_profile.has_fan_control and hasattr(self, "control_group"):
             read_only, follow = self.control_group.buttons()
             ready = self.ec.can_control and not self.options.dry_run
             follow.setEnabled(read_only.isEnabled() and ready)
-            self.control_readiness.setText(
-                "通道已就绪。每次启动后均可手动启用跟随曲线。" if ready else
-                "当前会话仅监控。" if self.options.dry_run else self.ec.probe_msg)
-            if self.ec.dry_run:
+            if self.options.dry_run:
+                text = "当前会话仅监控。"
+            elif ready and self.device_profile.requires_session_arm:
+                text = "通道已就绪。每次启动后均可手动启用跟随曲线。"
+            else:
+                text = self.ec.probe_msg
+            self.control_readiness.setText(text)
+            if not ready or self.ec.dry_run:
                 read_only.setChecked(True)
 
     def light_settings(self):
@@ -1781,10 +1798,12 @@ class Window(QWidget):
                                     defaultButton=MessageDialog.StandardButton.No) != MessageDialog.StandardButton.Yes:
                 self.control_group.buttons()[0].setChecked(True)
                 return
-        if self.device_profile.requires_session_arm and not self.ec.set_session_follow(not dry) and not dry:
+        if not self.ec.set_session_follow(not dry) and not dry:
             self.control_group.buttons()[0].setChecked(True)
             MessageDialog.warning(self, "风扇调度", self.ec.probe_msg)
             return
+        if not dry:
+            self.cfg.set(True, "control", "write_enabled", save=False)
         self.cfg.set(dry, "control", "dry_run")
         if dry:
             for choice in self.control_group.buttons():
@@ -2307,7 +2326,7 @@ class Window(QWidget):
                 "disabled": "已停用",
                 "missing": "未启用",
                 "outdated": "自启仍指向旧版或旧位置，点击「启用」可更新",
-                "conflict": "同名任务属于其他账户或程序，请在任务计划程序中查看",
+                "stale": "自启目标文件已找不到。可停用，或点击「启用」更新到当前版本。",
             }
             self.startup_state.setText(captions.get(state, detail))
             self.startup_enable.setEnabled(state not in {"enabled", "conflict"})
@@ -2500,13 +2519,14 @@ class Window(QWidget):
             QNetworkRequest,
         )
         from qdeck_contact import CONTACT_EMAIL, ContactDialog
-        from qdeck_updates import LATEST_RELEASE_API, RELEASES_URL, newer_release
+        from qdeck_updates import LATEST_RELEASE_API, RELEASES_URL, SETUP_NAME, installed_build, newer_release, release_setup
 
         frame, box = card(f"QDeck {APP_VERSION}")
         box.addWidget(label("广达第三方控制台", "muted"))
         status = label("", "muted")
         status.setWordWrap(True)
         network = QNetworkAccessManager(frame)
+        asset = None
 
         def contact():
             ContactDialog(self, version=APP_VERSION, model=self.model, board=self.device_profile.board).exec()
@@ -2518,6 +2538,7 @@ class Window(QWidget):
                 status.setText("无法打开浏览器。")
 
         def finished(reply):
+            nonlocal asset
             code = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
             error = reply.error()
             rate_limited = code == 429 or (code == 403 and reply.rawHeader("X-RateLimit-Remaining") == b"0")
@@ -2542,6 +2563,7 @@ class Window(QWidget):
                 return
             try:
                 tag = newer_release(body, APP_VERSION)
+                asset = release_setup(body, tag) if tag else None
             except ValueError:
                 status.setText("无法识别 GitHub 返回的版本信息。")
                 return
@@ -2549,30 +2571,102 @@ class Window(QWidget):
             if tag:
                 release.setProperty("tag", tag)
                 release.setText("查看新版")
+                install.setVisible(bool(asset and installed_build() and not (self.options.sim or self.options.benchmark)))
+
+        def request_for(url):
+            proxies = QNetworkProxyFactory.systemProxyForQuery(QNetworkProxyQuery(url))
+            if proxies:
+                network.setProxy(proxies[0])
+            request = QNetworkRequest(url)
+            request.setRawHeader(b"User-Agent", b"QDeck")
+            return request
 
         def check_for_updates():
             check.setEnabled(False)
             release.setProperty("tag", None)
             release.setText("打开发布页")
+            install.hide()
             status.setText("正在检查 GitHub 发布…")
-            url = QUrl(LATEST_RELEASE_API)
-            proxies = QNetworkProxyFactory.systemProxyForQuery(QNetworkProxyQuery(url))
-            if proxies:
-                network.setProxy(proxies[0])
-            request = QNetworkRequest(url)
+            request = request_for(QUrl(LATEST_RELEASE_API))
             request.setRawHeader(b"Accept", b"application/vnd.github+json")
-            request.setRawHeader(b"User-Agent", b"QDeck")
             request.setTransferTimeout(15000)
             request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
                                  QNetworkRequest.RedirectPolicy.SameOriginRedirectPolicy)
             reply = network.get(request)
             reply.finished.connect(lambda: finished(reply))
 
+        def install_update():
+            if not asset or self.quitting or self.update_installer is not None or not installed_build():
+                return
+            directory = Path(os.environ.get("LOCALAPPDATA") or qdeck_data.app_data_dir()) / "QDeck" / "updates"
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                status.setText("无法创建更新目录。可从发布页下载安装包。")
+                return
+            destination = directory / SETUP_NAME
+            output = QSaveFile(str(destination), frame)
+            if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+                output.deleteLater()
+                status.setText("无法写入更新目录。可从发布页下载安装包。")
+                return
+            check.setEnabled(False)
+            install.setEnabled(False)
+            status.setText("正在下载更新…")
+            candidate = asset
+            digest = hashlib.sha256()
+            received = 0
+            valid = True
+            request = request_for(QUrl(candidate.url))
+            request.setTransferTimeout(30_000)
+            request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                                 QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+            reply = network.get(request)
+            reply.setReadBufferSize(256 * 1024)
+
+            def read_chunk():
+                nonlocal received, valid
+                if not valid:
+                    return
+                chunk = reply.readAll()
+                received += chunk.size()
+                if received > candidate.size or output.write(chunk) != chunk.size():
+                    valid = False
+                    reply.abort()
+                    return
+                digest.update(bytes(chunk))
+                status.setText(f"正在下载更新… {received * 100 // candidate.size}%")
+
+            def complete_download():
+                read_chunk()
+                success = (valid and reply.error() == QNetworkReply.NetworkError.NoError
+                           and received == candidate.size and digest.hexdigest() == candidate.sha256
+                           and output.commit())
+                if not success:
+                    output.cancelWriting()
+                    qdeck_data.Log.write(f"[update] {received}/{candidate.size} B · {reply.error().name} · 校验或下载未完成")
+                reply.deleteLater()
+                output.deleteLater()
+                check.setEnabled(True)
+                install.setEnabled(True)
+                if success and not self.quitting and self.data_destination is None:
+                    status.setText("下载并校验完成，正在退出以安装更新…")
+                    self.update_installer = destination
+                    self.shutdown()
+                elif not success:
+                    status.setText("下载或校验失败。可以重试，或打开发布页。")
+
+            reply.readyRead.connect(read_chunk)
+            reply.finished.connect(complete_download)
+
         check = button("检查更新", check_for_updates)
         release = button("打开发布页", open_release)
+        install = button("立即更新", install_update)
+        install.setToolTip("下载并核验安装包后，QDeck 会退出并原地升级。")
         email = button("联系作者", contact)
         email.setToolTip(CONTACT_EMAIL)
-        row(box, check, release, email)
+        row(box, check, install, release, email)
+        install.hide()
         box.addWidget(status)
         return frame
 
@@ -2675,8 +2769,10 @@ def main(argv=None):
     if not options.benchmark and not options.sim and not qdeck_windows.acquire_single_instance():
         qdeck_windows.signal_existing_instance()
         return 0
+    profile = qdeck_hardware.device_profile()
     cfg = qdeck_config.ConfigStore(str(options.config) if options.config else qdeck_data.config_path(),
-                           default_poll_ms=qdeck_hardware.device_profile().default_poll_ms)
+                                 default_poll_ms=profile.default_poll_ms,
+                                 reset_legacy_follow=profile.register_firmware_identity is not None)
     if options.dry_run:
         cfg.data["control"]["dry_run"] = True
         cfg.data["control"]["read_ec_in_readonly"] = False

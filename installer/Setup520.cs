@@ -4,19 +4,27 @@ using System.IO;
 using System.Reflection;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("QDeck 5.35.3 Setup")]
+[assembly: AssemblyTitle("QDeck 5.35.4 Setup")]
 [assembly: AssemblyProduct("QDeck")]
-[assembly: AssemblyFileVersion("5.35.3.0")]
-[assembly: AssemblyInformationalVersion("5.35.3")]
+[assembly: AssemblyFileVersion("5.35.4.0")]
+[assembly: AssemblyInformationalVersion("5.35.4")]
 
 internal static class Setup520
 {
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         string temp = Path.Combine(Path.GetTempPath(), "QDeckSetup-" + Guid.NewGuid().ToString("N"));
         try
         {
+            bool update = args.Length != 0;
+            if (update)
+            {
+                int pid;
+                if (args.Length != 2 || args[0] != "--update-pid" || !int.TryParse(args[1], out pid) || pid <= 0)
+                    throw new ArgumentException("更新启动参数无效。");
+                WaitForQDeck(pid);
+            }
             Directory.CreateDirectory(temp);
             Extract("QDeck.Payload", Path.Combine(temp, "QDeck.zip"));
             string wizard = Path.Combine(temp, "setup.ps1");
@@ -24,7 +32,8 @@ internal static class Setup520
             string powershell = Path.Combine(Environment.SystemDirectory,
                 @"WindowsPowerShell\v1.0\powershell.exe");
             var start = new ProcessStartInfo(powershell,
-                "-NoProfile -STA -NonInteractive -ExecutionPolicy Bypass -File \"" + wizard + "\"");
+                "-NoProfile -STA -NonInteractive -ExecutionPolicy Bypass -File \"" + wizard + "\"" +
+                (update ? " -Update" : ""));
             start.UseShellExecute = false;
             start.CreateNoWindow = true;
             start.RedirectStandardError = true;
@@ -53,6 +62,18 @@ internal static class Setup520
             try { Directory.Delete(temp, true); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static void WaitForQDeck(int pid)
+    {
+        Process app;
+        try { app = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return; }
+        using (app)
+        {
+            if (!app.WaitForExit(45000))
+                throw new TimeoutException("QDeck 尚未退出，请从托盘退出后重试更新。");
         }
     }
 
