@@ -1,0 +1,4 @@
+Lucide icons
+https://github.com/lucide-icons/lucide/tree/27f08c06887cff59f72221c8d4c7eaf075ff38a4/icons
+These monochrome PNGs were rendered from the corresponding upstream SVG icons.
+See LICENSE.txt for copyright and license text.

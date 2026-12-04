@@ -1,0 +1,56 @@
+# -*- mode: python ; coding: utf-8 -*-
+from pathlib import Path
+import re
+
+from PyInstaller.utils.win32 import versioninfo
+from qdeck_probe_files import PROBE_ASSEMBLIES, PROBE_PLUGINS
+
+root = Path(SPECPATH)
+entry = root / "qdeck_520.py"
+version = re.search(r'^APP_VERSION = "(\d+\.\d+)"$', entry.read_text(encoding="utf-8"), re.MULTILINE)[1]
+version_parts = (*map(int, version.split(".")), 0, 0)
+version_resource = versioninfo.VSVersionInfo(
+    ffi=versioninfo.FixedFileInfo(filevers=version_parts, prodvers=version_parts),
+    kids=[
+        versioninfo.StringFileInfo([versioninfo.StringTable("040904B0", [
+            versioninfo.StringStruct("FileDescription", "QDeck"),
+            versioninfo.StringStruct("FileVersion", version),
+            versioninfo.StringStruct("ProductName", "QDeck"),
+            versioninfo.StringStruct("ProductVersion", version),
+        ])]),
+        versioninfo.VarFileInfo([versioninfo.VarStruct("Translation", [0x0409, 1200])]),
+    ],
+)
+assets = root / "data"
+resources = [(str(assets / name), "data") for name in
+             ("qdeck-shell.ico", "fancontrol.ico", "LibreHardwareMonitorLib.dll", "nbfc.exe")]
+probe_assets = root / "build_setup"
+resources.extend((str(probe_assets / name), "data") for name in ("ec-probe.exe", *PROBE_ASSEMBLIES)
+                 if name != "nbfc.exe")
+resources.extend((str(probe_assets / name), "data/Plugins") for name in PROBE_PLUGINS)
+resources.append((str(root / "LICENSE"), "."))
+resources.append((str(assets / "licenses"), "licenses"))
+resources.append((str(assets / "icons" / "lucide"), "data/icons/lucide"))
+lighting_assets = assets / "lighting"
+if lighting_assets.is_dir():
+    resources.append((str(lighting_assets), "data/lighting"))
+
+a = Analysis(
+    [str(entry)], pathex=[str(root)], datas=resources,
+    hiddenimports=["clr", "clr_loader", "pythonnet", "pycparser.lextab", "pycparser.yacctab",
+                   "PIL.IcoImagePlugin", "PIL.JpegImagePlugin"],
+    excludes=["tkinter", "_tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6.QtQml",
+              "PySide6.QtQuick", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
+              "numpy", "scipy", "matplotlib", "pandas", "IPython", "pytest",
+              "pkg_resources", "setuptools"],
+    optimize=1,  # Python.NET uses pycparser, whose grammar is stored in docstrings.
+)
+
+plugins = {"qwindows.dll", "qico.dll", "qjpeg.dll", "qschannelbackend.dll"}
+a.binaries = [(dest, source, kind) for dest, source, kind in a.binaries
+              if "pyside6/plugins/" not in dest.replace("\\", "/").lower()
+              or Path(dest).name.lower() in plugins]
+pyz = PYZ(a.pure)
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="QDeck", console=False,
+          icon=str(assets / "qdeck-shell.ico"), version=version_resource, upx=False)
+bundle = COLLECT(exe, a.binaries, a.datas, name="QDeck", upx=False)

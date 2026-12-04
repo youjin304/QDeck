@@ -1,0 +1,333 @@
+"""ACPI event queries, reports, and process memory diagnostics."""
+from __future__ import annotations
+
+import ctypes
+import datetime as _dt
+import re
+import subprocess
+import time
+from collections import deque
+from ctypes import wintypes
+
+from qdeck_data import APP_NAME, Log, log_path
+from qdeck_ec_trace import ec_activity
+from qdeck_hardware import GmWmiSensors, device_profile, diagnostic_hardware, smbios_bios_ec, system_model_name
+from qdeck_windows import is_admin
+
+
+def acpi_event_command(*, timeouts_only=False, limit=64, minutes=1440):
+    condition = "EventID=13" if timeouts_only else "(EventID=13 or EventID=15)"
+    if minutes is not None:
+        span = max(1, int(minutes)) * 60_000
+        condition += f" and TimeCreated[timediff(@SystemTime) >= 0 and timediff(@SystemTime) <= {span}]"
+    query = f"*[System[Provider[@Name='ACPI'] and {condition}]]"
+    return ["wevtutil", "qe", "System", "/q:" + query, f"/c:{limit}",
+            "/rd:true", "/f:xml", "/uni:true"]
+
+
+def parse_acpi_events(output):
+    text = output.decode("utf-16-le", errors="replace")
+    records = []
+    for event in re.findall(r"<System(?:\s[^>]*)?>(.*?)</System>", text, re.S):
+        number = re.search(r"<EventID(?:\s[^>]*)?>(13|15)</EventID>", event)
+        record = re.search(r"<EventRecordID>(\d+)</EventRecordID>", event)
+        stamp = re.search(r"\bSystemTime=['\"]([^'\"]+)['\"]", event)
+        if number and record and stamp:
+            try:
+                timestamp = _dt.datetime.fromisoformat(stamp[1].replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if timestamp.tzinfo is not None:
+                records.append((timestamp.timestamp(), int(record[1]), int(number[1])))
+    return records
+
+
+def recent_acpi_events(*, timeouts_only=False, minutes=1440, limit=800, timeout=8, log_error=True):
+    try:
+        command = acpi_event_command(timeouts_only=timeouts_only, minutes=minutes, limit=limit)
+        result = subprocess.run(command, capture_output=True, timeout=timeout,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode == 0:
+            return parse_acpi_events(result.stdout)
+        if log_error:
+            detail = result.stderr.decode("utf-16-le", errors="replace").strip("\ufeff \r\n")
+            Log.write(f"[ec] Windows ACPI 事件查询失败 ({result.returncode}): {detail}")
+    except (OSError, subprocess.TimeoutExpired):
+        if log_error:
+            Log.exception("ACPI 事件查询")
+    return None
+
+
+def acpi_ec_event_counts(minutes: int = 1440) -> dict:
+    """统计时间窗口内的 ACPI 事件 13 和 15。"""
+    events = recent_acpi_events(minutes=minutes, timeout=20, log_error=False) or ()
+    return {str(number): sum(event[2] == number for event in events) for number in (13, 15)}
+
+
+def acpi_wmi_sensor_buffer() -> dict:
+    """读 ACPI-WMI 固件通道缓冲区（RW_GMWMI），解析温度/转速。
+
+    实测布局（2026-10，雷神 911X）：
+        [0] 状态   [1] 操作码 0xFA(读传感器)   [3] 数量
+        [4..7]  CPU 温度   [8..11]  GPU 温度
+        [12..15] CPU 转速  [16..19] GPU 转速
+
+    ★ 只读 ★ 不改 Active、不写 BufferBytes。
+    """
+    if GmWmiSensors.CODE_TEMP not in device_profile().firmware_reads:
+        return {}
+    try:
+        ps = ("$ErrorActionPreference='Stop';"
+              "Get-CimInstance -Namespace root/WMI -ClassName RW_GMWMI | "
+              "ForEach-Object { (($_.BufferBytes | ForEach-Object "
+              "{ $_.ToString('X2') }) -join '') }")
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True, text=True, errors="replace", timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        hexs = (r.stdout or "").strip().splitlines()
+        if not hexs:
+            return {}
+        raw = bytes.fromhex(hexs[0].strip())
+        if len(raw) < 20:
+            return {}
+        u = lambda off: int.from_bytes(raw[off:off + 4], "little")
+        return {"raw": raw, "cpu": u(4), "gpu": u(8),
+                "cpu_rpm": u(12), "gpu_rpm": u(16)}
+    except Exception:
+        Log.exception("acpi_wmi_sensor_buffer")
+        return {}
+
+
+def recent_ec_log(limit=40, *, errors_only=False):
+    lines = deque(maxlen=limit)
+    path = log_path()
+    for log in (path + ".1", path):
+        try:
+            with open(log, encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if "[ec]" in line and (not errors_only or any(
+                            word in line for word in ("失败", "超时", "未确认"))):
+                        lines.append(line.rstrip())
+        except FileNotFoundError:
+            continue
+    return list(lines)
+
+
+def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> str:
+    """收集版本、固件、EC 状态及近期日志。"""
+    import platform as _pf
+    lines = []
+
+    def add(k, v):
+        lines.append(f"{k:<14}: {v}")
+
+    lines.append("=" * 60)
+    lines.append(f"{APP_NAME} 诊断报告")
+    lines.append("=" * 60)
+    add("生成时间", time.strftime("%Y-%m-%d %H:%M:%S"))
+    add("程序版本", version)
+
+    lines.append("")
+    lines.append("【系统】")
+    profile = device_profile()
+    add("机型", system_model_name() or "未知")
+    add("主板型号", profile.board or "未知")
+    add("机型档案", profile.name)
+    add("控制能力", profile.status)
+    add("档案默认轮询", f"{profile.default_poll_ms} ms")
+    cpu, graphics = diagnostic_hardware()
+    add("CPU", cpu or "未知")
+    add("显卡驱动条目", " / ".join(graphics) or "未知")
+    try:
+        add("Windows", _pf.platform())
+        add("架构", _pf.machine())
+    except Exception:
+        pass
+    try:
+        add("管理员", "是" if is_admin() else "否")
+    except Exception:
+        pass
+
+    lines.append("")
+    lines.append("【BIOS / EC 固件】")
+    info = smbios_bios_ec()
+    if info:
+        add("BIOS 厂商", info.get("vendor") or "?")
+        add("BIOS 版本", info.get("version") or "?")
+        add("BIOS 日期", info.get("date") or "?")
+        add("EC 固件", info.get("ec") or "厂商未在 SMBIOS 中填写")
+    else:
+        add("SMBIOS", "读取失败")
+
+    worker = getattr(app, "worker", None)
+    add("采样状态", getattr(worker, "status", "未初始化"))
+    if probe_buffer and GmWmiSensors.CODE_TEMP in profile.firmware_reads and not profile.probe_firmware_identity:
+        lines.append("")
+        lines.append("【固件通道（ACPI-WMI RW_GMWMI，只读）】")
+        buf = acpi_wmi_sensor_buffer()
+        if buf:
+            add("状态", "可用，32 字节")
+            add("原始", buf["raw"].hex(" "))
+            add("解码", f"CPU {buf['cpu']}C / GPU {buf['gpu']}C  "
+                        f"CPU风机 {buf['cpu_rpm']}RPM / GPU风机 {buf['gpu_rpm']}RPM")
+        else:
+            add("状态", "不可用或读取失败")
+
+    lines.append("")
+    lines.append("【ACPI 事件（最近 24 小时）】")
+    events = recent_acpi_events()
+    if events is None:
+        add("事件日志", "读取失败，请查看 [ec] 日志")
+    else:
+        add("事件 13", f"{sum(event[2] == 13 for event in events)} 次（EC 超时未响应）")
+        add("事件 15", f"{sum(event[2] == 15 for event in events)} 次（返回未请求的数据）")
+        if len(events) >= 800:
+            add("查询范围", "最近 800 条匹配记录")
+        for stamp, record, number in events[:12]:
+            add(f"ACPI {number}", f"{_dt.datetime.fromtimestamp(stamp):%Y-%m-%d %H:%M:%S} · 记录 {record}")
+            if number == 13:
+                for operation in ec_activity.near(stamp)[-3:]:
+                    lines.append(f"  QDeck 同期操作 · {operation}")
+
+    lines.append("")
+    lines.append("【QDeck 本次运行的近期 EC 操作】")
+    lines.append("同期操作用于对照时间，ACPI 事件本身不标识请求发起方。")
+    lines.extend(ec_activity.tail() or ["暂无记录"])
+
+    lines.append("")
+    lines.append("【EC 控制器】")
+    try:
+        ec = getattr(app, "ec", None) if app is not None else None
+        if ec is not None:
+            if ec.native:
+                add("通道", "原生 WMI（RW_GMWMI）" if ec.native.native_verified else "系统监控")
+                if ec.native.native_sku is not None:
+                    add("固件 SKU", f"0x{ec.native.native_sku:02X}")
+                if ec.native.native_protocol is not None:
+                    add("固件协议版本", f"0x{ec.native.native_protocol:04X}")
+            elif not ec.profile.fan_register_control:
+                add("通道", "系统监控")
+            if ec.profile.fan_register_control:
+                add("风扇控制通道", ec.exe or "ec-probe 未就绪")
+            add("风扇控制就绪", "是" if ec.can_control else "否")
+            add("只读监控", "是" if getattr(ec, "dry_run", True) else "否（跟随曲线）")
+            add("写入次数", getattr(ec, "write_count", 0))
+            add("写入失败次数", getattr(ec, "fail_count", 0))
+            add("读取失败次数", getattr(ec, "read_fail_count", 0))
+            add("启动自检", getattr(ec, "probe_msg", "未知"))
+            add("上次错误", getattr(ec, "last_error", "") or "无")
+        else:
+            add("状态", "未初始化")
+    except Exception:
+        Log.exception("diag/ec")
+    if getattr(worker, "ec_fused", False):
+        result = getattr(worker, "ec_fuse_result", None)
+        add("EC 保护", "已确认自动调度" if result else "自动调度未确认" if result is False else "正在恢复")
+    else:
+        add("EC 保护", "未触发")
+
+    lines.append("")
+    lines.append("【配置要点】")
+    try:
+        cfg = getattr(app, "cfg", None)
+        if cfg is not None:
+            for key, label in (("dry_run", "dry_run"),
+                               ("poll_ms", "轮询间隔ms"),
+                               ("ec_write_min_gap_s", "写入最小间隔s"),
+                               ("hysteresis_pct", "死区%"),
+                               ("ec_fuse_enabled", "EC 保护启用"),
+                               ("ec_fuse_count", "EC 保护阈值"),
+                               ("ec_fuse_window_min", "EC 保护窗口分钟"),
+                               ("read_ec_in_readonly", "只读下读EC")):
+                add(label, cfg.get("control", key, default="（默认）"))
+    except Exception:
+        Log.exception("diag/cfg")
+
+    lines.append("")
+    lines.append("【最近 40 行 [ec] 日志】")
+    try:
+        ecs = recent_ec_log()
+        lines.extend("  " + text for text in ecs)
+        if not ecs:
+            lines.append("  （暂无 EC 记录）")
+    except Exception:
+        Log.exception("diag/log")
+
+    lines.append("")
+    lines.append("=" * 60)
+    return "\n".join(lines)
+
+
+class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t)]
+
+
+class _MemoryCountersEx2(PROCESS_MEMORY_COUNTERS_EX):
+    _fields_ = [("PrivateWorkingSetSize", ctypes.c_size_t), ("SharedCommitUsage", ctypes.c_ulonglong)]
+
+
+def _process_memory_info(counter_type):
+    read = ctypes.windll.psapi.GetProcessMemoryInfo
+    read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD]
+    read.restype = wintypes.BOOL
+    get_process = ctypes.windll.kernel32.GetCurrentProcess
+    get_process.restype = ctypes.c_void_p
+    counters = counter_type()
+    counters.cb = ctypes.sizeof(counters)
+    if not read(get_process(), ctypes.byref(counters), counters.cb):
+        raise OSError("GetProcessMemoryInfo failed")
+    return counters
+
+
+def process_memory_counts():
+    counters = _process_memory_info(_MemoryCountersEx2)
+    return {"working_set": counters.WorkingSetSize,
+            "private_working_set": counters.PrivateWorkingSetSize,
+            "private_commit": counters.PrivateUsage}
+
+
+def process_memory_mb() -> tuple:
+    """返回 (工作集 MiB, 私有提交 MiB)。"""
+    try:
+        c = _process_memory_info(PROCESS_MEMORY_COUNTERS_EX)
+        return c.WorkingSetSize / 1048576.0, c.PrivateUsage / 1048576.0
+    except Exception:
+        return 0.0, 0.0
+
+
+def trim_working_set() -> tuple:
+    """整理工作集并返回前后数值。"""
+    try:
+        before = process_memory_mb()[0]
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        ok = False
+        try:                       # Win7+ 优先用 K32EmptyWorkingSet
+            k32.K32EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+            ok = bool(k32.K32EmptyWorkingSet(k32.GetCurrentProcess()))
+        except Exception:
+            ok = False
+        if not ok:
+            psapi = ctypes.WinDLL("psapi")
+            psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+            ok = bool(psapi.EmptyWorkingSet(k32.GetCurrentProcess()))
+        if not ok:
+            Log.write("[mem] EmptyWorkingSet 失败")
+            return 0.0, 0.0
+        after = process_memory_mb()[0]
+        Log.write(f"[mem] 整理工作集 {before:.1f} MB -> {after:.1f} MB"
+                  f"（私有提交不变）")
+        return before, after
+    except Exception:
+        Log.exception("trim_working_set")
+        return 0.0, 0.0

@@ -1,0 +1,50 @@
+MIT License
+
+Copyright (c) 2026 LaptopFanControl contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---------------------------------------------------------------------------
+第三方组件与各自许可
+
+data/LibreHardwareMonitorLib.dll
+    LibreHardwareMonitor — Mozilla Public License 2.0 (MPL-2.0)
+    仅作二进制分发，未修改。源码：https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
+
+pystray / Pillow
+    LGPL-3.0 / MIT-CMU
+
+pyinstaller（仅打包用）
+    GPL-2.0 with bootloader exception
+
+ec-probe.exe / nbfc.exe 及其依赖
+    NoteBook FanControl 1.6.3 — GNU General Public License v3.0。
+    QDeck 作为独立程序调用原版 ec-probe。上游版本及对应源码：
+    https://github.com/hirschmann/nbfc/releases/tag/1.6.3
+    https://github.com/hirschmann/nbfc/archive/refs/tags/1.6.3.zip
+    本次打包的许可证见 licenses/NBFC-LICENSE.md。
+
+---------------------------------------------------------------------------
+关于逆向工程的说明
+
+本项目中的「广达 ACPI-WMI 协议」（见 README 的协议章节）是通过对
+本机已安装软件的**互操作性分析**得到的，目的是让第三方程序能够与
+硬件固件正常协作。分析过程全程只读、不修改、不再分发原软件的代码或二进制。
+
+若权利人认为有不妥之处，请联系删除相关章节。
