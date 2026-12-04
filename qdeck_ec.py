@@ -111,7 +111,8 @@ class ECController:
     def _candidates(self) -> list:
         """按优先级列出候选 ec-probe.exe。
 
-        NFB 官方安装目录排第一：那里的 ec-probe 依赖齐全（实测可读写 EC）。
+        先用用户指定路径，再查找已安装的 NBFC 和随包提供的副本。
+        选择工具前会检查同目录的运行依赖。
         """
         out = []
         env = os.environ.get("FANCONTROL_EC_PROBE", "").strip()
