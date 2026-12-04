@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 import qdeck_config
+import qdeck_cpu_pl1_test
 import qdeck_data
 import qdeck_diagnostics
 import qdeck_ec
@@ -47,7 +48,7 @@ from qdeck_widgets import (
 )
 
 
-APP_VERSION = "5.35.2"
+APP_VERSION = "5.35.3"
 TEXT_SIZES = (80, 90, 100, 110, 125, 140)
 FAN_CONTROL_UNAVAILABLE = "风扇由固件调速。当前机型的写入通道尚未验证，无法启用跟随曲线。"
 THEMES = (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"), ("custom", "自定义"))
@@ -194,6 +195,7 @@ class Window(QWidget):
         self.next_perf = 0
         self.previous_perf = None
         self.power_source = None
+        self.cpu_pl1_test = None
         self.previous_scheme = ""
         self.tray = None
         self.tray_hint_shown = False
@@ -208,7 +210,8 @@ class Window(QWidget):
         self.restoring_compact = False
         self.activation.connect(self.reveal)
         self.hotkey.connect(self.on_hotkey, Qt.ConnectionType.QueuedConnection)
-        self.setWindowTitle(f"QDeck {APP_VERSION}")
+        title = f"QDeck {APP_VERSION}"
+        self.setWindowTitle(f"{title} · PL1 测试版" if qdeck_cpu_pl1_test.enabled() else title)
         self.setWindowIcon(self.app_icon())
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, False)
         self.set_compact_size()
@@ -542,6 +545,11 @@ class Window(QWidget):
             self.performance_buttons[key] = choice
         self.performance_text = label("", "muted")
         box.addWidget(self.performance_text)
+        if qdeck_cpu_pl1_test.enabled():
+            from qdeck_cpu_pl1_panel import CpuPl1TestPanel
+
+            self.cpu_pl1_test = CpuPl1TestPanel(self, read_only=self.options.dry_run or self.options.sim)
+            box.addWidget(self.cpu_pl1_test)
         main.addWidget(performance)
         self.show_performance(self.current_performance())
         main.addStretch()
@@ -1306,6 +1314,8 @@ class Window(QWidget):
     def shutdown(self):
         if self.quitting:
             return
+        if self.cpu_pl1_test is not None:
+            self.cpu_pl1_test.cancel()
         if self.monitor_starting:
             self.exit_requested = True
             return
@@ -1849,6 +1859,8 @@ class Window(QWidget):
                 self, "切换性能模式", f"切换到「{name}」并写入固件功耗档位？",
                 defaultButton=MessageDialog.StandardButton.No) != MessageDialog.StandardButton.Yes:
             return
+        if self.cpu_pl1_test is not None:
+            self.cpu_pl1_test.cancel()
         self.performance_pending = True
         self.run_io(lambda: self.switch_performance(key, source),
                     lambda result: self.performance_finished(result, name, manual, source is not None))
@@ -2633,11 +2645,17 @@ def arguments(argv):
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--memory-report", type=Path)
+    parser.add_argument("--cpu-pl1-worker", nargs=3, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     options = arguments(argv)
+    if options.cpu_pl1_worker:
+        watts, seconds, directory = options.cpu_pl1_worker
+        if not qdeck_cpu_pl1_test.enabled() or not (watts.isdecimal() and seconds.isdecimal()):
+            return 2
+        return qdeck_cpu_pl1_test.run_worker(int(watts), int(seconds), Path(directory))
     if options.benchmark and options.config is None:
         raise SystemExit("--benchmark requires --config")
     if options.memory_report and not options.benchmark:

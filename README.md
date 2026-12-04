@@ -13,12 +13,12 @@ QDeck 按机型档案选择通道。未匹配调速档案的设备只提供监�
 
 ## 下载与安装
 
-当前发行版为 **5.35.2**。[更新记录](https://github.com/youjin304/QDeck/releases/tag/v5.35.2) · [全部版本](https://github.com/youjin304/QDeck/releases)
+当前发行版为 **5.35.3**。[更新记录](https://github.com/youjin304/QDeck/releases/tag/v5.35.3) · [全部版本](https://github.com/youjin304/QDeck/releases)
 
 | 下载 | 使用方式 |
 | --- | --- |
-| [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.2/QDeckSetup.exe) | 运行 `QDeckSetup.exe`。 |
-| [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.2/QDeck-5.35.2-portable.zip) | 解压整个 ZIP，在解压后的 `QDeck` 文件夹中运行 `QDeck.exe`。 |
+| [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.3/QDeckSetup.exe) | 运行 `QDeckSetup.exe`。 |
+| [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.3/QDeck-5.35.3-portable.zip) | 解压整个 ZIP，在解压后的 `QDeck` 文件夹中运行 `QDeck.exe`。 |
 
 两种发行包都带有 Python、Qt、LibreHardwareMonitor 和 **NBFC 1.6.3 命令行组件**（含 `ec-probe.exe` 与 `nbfc.exe`），可直接使用随包组件。已安装的 NBFC 路径也是 `ec-probe` 的兼容查找位置。固件调速需要管理员权限和对应通道通过自检。
 
@@ -40,7 +40,7 @@ QDeck 按机型档案选择通道。未匹配调速档案的设备只提供监�
 
 ## 与原厂 Demo / ControlCenter 的关系
 
-| 能力 | QDeck 5.35.2 的实现 |
+| 能力 | QDeck 5.35.3 的实现 |
 | --- | --- |
 | **监控与自定义风扇** | QDeck 直接使用匹配档案的硬件通道，无需打开原厂界面。见[两套风扇调控通道](#两套风扇调控通道)。 |
 | **办公 / 游戏 / 狂暴** | QDeck 可以切换已安装的原厂 Windows 电源方案。911X 和匹配的 S8 档案还提供「性能联动」，需用户开启并手动确认，固件档位由机型和协议校验限制。S8 的实机写入效果待验证。 |
@@ -71,14 +71,14 @@ QDeck 按机型档案选择通道。未匹配调速档案的设备只提供监�
 
 ```powershell
 python -m pip install PySide6-Essentials==6.8.3 PyInstaller pythonnet Pillow
-python -m PyInstaller --distpath dist/v5.35.2 qdeck_520.spec
+python -m PyInstaller --distpath dist/v5.35.3 qdeck_520.spec
 powershell -NoProfile -ExecutionPolicy Bypass -File installer/build_setup_520.ps1
 ```
 
 模拟运行与内存测量可使用独立配置，报告包含工作集和私有提交量。
 
 ```powershell
-./dist/v5.35.2/QDeck/QDeck.exe --sim --benchmark --config build/qdeck-bench.json --memory-report build/qdeck-memory.json
+./dist/v5.35.3/QDeck/QDeck.exe --sim --benchmark --config build/qdeck-bench.json --memory-report build/qdeck-memory.json
 ```
 
 | 深入阅读 | 内容 |

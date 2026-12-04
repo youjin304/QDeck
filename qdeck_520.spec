@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
+import os
 import re
 
 from PyInstaller.utils.win32 import versioninfo
@@ -32,6 +33,13 @@ resources.extend((str(probe_assets / name), "data/Plugins") for name in PROBE_PL
 resources.append((str(root / "LICENSE"), "."))
 resources.append((str(assets / "licenses"), "licenses"))
 resources.append((str(assets / "icons" / "lucide"), "data/icons/lucide"))
+if os.environ.get("QDECK_CPU_PL1_TEST") == "1":
+    from qdeck_cpu_pl1_test import TEST_MARKER
+
+    marker = root / "build" / "cpu-pl1-test" / TEST_MARKER
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    resources.append((str(marker), "data"))
 lighting_assets = assets / "lighting"
 if lighting_assets.is_dir():
     resources.append((str(lighting_assets), "data/lighting"))

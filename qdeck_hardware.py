@@ -1414,6 +1414,13 @@ class NvmlGpu:
         mem = self._u32(self._f_clock, NVML_CLOCK_MEM)
         return core, mem
 
+    def power_usage(self):
+        """GPU 实时功耗，单位瓦。"""
+        if not self.available:
+            return None
+        mw = self._u32(self._f_power)
+        return round(mw / 1000.0, 1) if mw is not None else None
+
     def power(self):
         """(当前功耗 W, 功耗上限 W)，单位瓦，读不到就是 None。
 
@@ -1421,10 +1428,9 @@ class NvmlGpu:
         """
         if not self.available:
             return None, None
-        mw = self._u32(self._f_power)
+        watts = self.power_usage()
         lim = self._u32(self._f_limit)
-        return (round(mw / 1000.0, 1) if mw is not None else None,
-                round(lim / 1000.0, 1) if lim is not None else None)
+        return watts, round(lim / 1000.0, 1) if lim is not None else None
 
     def utilization(self):
         """(GPU 占用 %, 显存占用 %)，读不到就是 None。"""

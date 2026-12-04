@@ -106,7 +106,12 @@ class ECController:
                 have = {entry.name.lower() for entry in entries if entry.is_file()}
         except OSError:
             return list(ECController.REQUIRED_SIBLINGS)
-        return [n for n in ECController.REQUIRED_SIBLINGS if n.lower() not in have]
+        missing = [n for n in ECController.REQUIRED_SIBLINGS if n.lower() not in have]
+        plugins = os.path.join(d, "Plugins")
+        if (os.path.isfile(os.path.join(plugins, "StagWare.Hardware.dll"))
+                and not os.path.isfile(os.path.join(plugins, "OpenHardwareMonitorLib.dll"))):
+            missing.append("Plugins/OpenHardwareMonitorLib.dll")
+        return missing
 
     def _candidates(self) -> list:
         """按优先级列出候选 ec-probe.exe。
@@ -153,7 +158,7 @@ class ECController:
                 self.exe, self.cwd = cand, os.path.dirname(os.path.abspath(cand))
                 Log.write(f"[ec] using ec-probe: {self.exe}")
                 return
-            Log.write(f"[ec] 跳过 {cand}：同目录缺少 {', '.join(missing)}")
+            Log.write(f"[ec] 跳过 {cand}：缺少运行依赖 {', '.join(missing)}")
             if fallback is None:
                 fallback = (cand, missing)
         if fallback:
@@ -707,14 +712,14 @@ class ControlWorker:
                 # 界面上显示成「—」。**绝不允许它影响温度那条链** ——
                 # 温度读不到会瞎控风扇，那才是要命的事。
                 # 显存占用也走这条：一次 nvmlDeviceGetMemoryInfo 就够，几微秒。
-                gpu_core = gpu_mem = gpu_pw = gpu_pw_lim = None
+                gpu_core = gpu_mem = gpu_pw = None
                 gpu_util = gpu_mem_util = None
                 gpu_vram_used = gpu_vram_total = None
                 try:
                     _nv = gpu_nvml()
                     if _nv is not None:
                         gpu_core, gpu_mem = _nv.clocks()
-                        gpu_pw, gpu_pw_lim = _nv.power()
+                        gpu_pw = _nv.power_usage()
                         gpu_util, gpu_mem_util = _nv.utilization()
                         gpu_vram_used, gpu_vram_total = _nv.memory()
                 except Exception:
@@ -789,7 +794,6 @@ class ControlWorker:
                                    "gpu_core_mhz": gpu_core,
                                    "gpu_mem_mhz": gpu_mem,
                                    "gpu_power": gpu_pw,
-                                   "gpu_power_limit": gpu_pw_lim,
                                    "gpu_util": gpu_util,
                                    "gpu_mem_util": gpu_mem_util,
                                    "gpu_mem_used": gpu_vram_used,
