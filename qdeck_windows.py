@@ -734,8 +734,9 @@ HOTKEY_ACTIONS = (
     ("apply_now", "立即按曲线调一次", "不等采样周期，马上重算一次风扇转速"),
 )
 QT_HOTKEY_ACTIONS = (
-    HOTKEY_ACTIONS[0], HOTKEY_ACTIONS[1],
-    ("toggle_fullscreen", "切换全屏 / 小窗", ""), HOTKEY_ACTIONS[3],
+    *HOTKEY_ACTIONS,
+    ("toggle_fullscreen", "切换全屏 / 小窗", ""),
+    ("toggle_camera", "启用 / 禁用内置摄像头", "复用设备页的摄像头开关"),
 )
 
 

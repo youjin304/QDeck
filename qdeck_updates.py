@@ -29,23 +29,24 @@ def version_parts(tag):
     return tuple(int(part or 0) for part in match.groups())
 
 
-def newer_release(body, current):
+def available_update(body, current) -> tuple[str | None, SetupAsset | None]:
     release = json.loads(body)
     if not isinstance(release, dict):
         raise ValueError("Invalid release data")
     if release.get("draft") or release.get("prerelease"):
-        return None
+        return None, None
     tag = release.get("tag_name")
     if not isinstance(tag, str):
         raise ValueError("Missing release tag")
-    return tag if version_parts(tag) > version_parts(current) else None
+    if version_parts(tag) <= version_parts(current):
+        return None, None
+    return tag, release_setup(release.get("assets"), tag)
 
 
-def release_setup(body, tag) -> SetupAsset | None:
-    expected_url = f"{RELEASES_URL}/download/{tag}/{SETUP_NAME}"
-    assets = json.loads(body).get("assets")
+def release_setup(assets, tag) -> SetupAsset | None:
     if not isinstance(assets, list):
         return None
+    expected_url = f"{RELEASES_URL}/download/{tag}/{SETUP_NAME}"
     for asset in assets:
         if not isinstance(asset, dict) or asset.get("name") != SETUP_NAME:
             continue

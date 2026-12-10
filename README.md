@@ -6,7 +6,7 @@
 
 ## 下载
 
-**当前版本 5.35.4** · [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.4/QDeckSetup.exe) · [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.4/QDeck-5.35.4-portable.zip) · [更新记录](https://github.com/youjin304/QDeck/releases)
+**当前版本 5.35.5** · [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.5/QDeckSetup.exe) · [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.5/QDeck-5.35.5-portable.zip) · [更新记录](https://github.com/youjin304/QDeck/releases)
 
 安装版直接运行 `QDeckSetup.exe`。便携版完整解压后运行 `QDeck.exe`。两个包均包含运行依赖和 `ec-probe`，可直接使用随包组件。
 
@@ -39,11 +39,13 @@
 
 界面入口在 [qdeck_520.py](qdeck_520.py)，机型与传感器在 [qdeck_hardware.py](qdeck_hardware.py)，风扇控制在 [qdeck_ec.py](qdeck_ec.py)。构建前按清单准备 LibreHardwareMonitor 和 NBFC 组件。 [打包配置](qdeck_520.spec) · [NBFC 依赖](qdeck_probe_files.py)
 
+当前桌面版使用 PySide6，打包配置排除了 Tkinter。仓库中的 `fan_control*.py` 和 `qdeck_qt/` 是历史实现。
+
 ```powershell
 python -m pip install PySide6-Essentials==6.8.3 PyInstaller pythonnet Pillow
 python -m unittest discover -s tests
-python -m PyInstaller --distpath dist/v5.35.4 qdeck_520.spec
-powershell -NoProfile -ExecutionPolicy Bypass -File installer/build_setup_520.ps1
+python -m PyInstaller --distpath dist/local-build qdeck_520.spec
+powershell -NoProfile -ExecutionPolicy Bypass -File installer/build_setup_520.ps1 -ReleaseDir dist/local-build
 ```
 
 [风扇曲线设计](docs/风扇曲线设计.md) · [历史 README](https://github.com/youjin304/QDeck/blob/974b0778d469696ec6794c6d2475564fab3cd95d/README.md)

@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -16,12 +16,11 @@ import threading
 import time
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QFileSystemWatcher, QIODevice, QParallelAnimationGroup, QPoint, QPointF, QProcess,
-    QPropertyAnimation, QSaveFile,
-    QRect, QRegularExpression, QSignalBlocker, Qt, QTimer, QUrl, Signal,
+    QByteArray, QEasingCurve, QEvent, QFileSystemWatcher, QParallelAnimationGroup, QPoint, QPointF, QProcess,
+    QPropertyAnimation, QRect, QRegularExpression, QSignalBlocker, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QDesktopServices, QFontDatabase, QIcon, QKeySequence, QPainter, QPalette,
+    QColor, QFontDatabase, QIcon, QKeySequence, QPainter, QPalette,
     QPen, QPixmap, QPixmapCache, QRegularExpressionValidator, QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -50,7 +49,7 @@ from qdeck_widgets import (
 )
 
 
-APP_VERSION = "5.35.4"
+APP_VERSION = "5.35.5"
 TEXT_SIZES = (80, 90, 100, 110, 125, 140)
 FAN_CONTROL_UNAVAILABLE = "风扇由固件调速。当前机型的写入通道尚未验证，无法启用跟随曲线。"
 THEMES = (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"), ("custom", "自定义"))
@@ -185,6 +184,8 @@ class Window(QWidget):
         self.exit_allowed = False
         self.exit_requested = False
         self.data_destination = None
+        self.fan_restore_pending = False
+        self.fan_restore_confirmed = True
         self.fuse_warned = False
         self.probe_warned = False
         self.acpi_record_id = None
@@ -210,14 +211,16 @@ class Window(QWidget):
         self.keyboard = qdeck_windows.KeyBlocker()
         self.hotkeys = qdeck_windows.GlobalHotkeys(self.hotkey.emit, qdeck_windows.QT_HOTKEY_ACTIONS)
         self.compact_geometry = None
+        self.fullscreen_from_maximized = False
         self.restoring_compact = False
+        self.window_geometry_timer = QTimer(self, interval=600, singleShot=True)
+        self.window_geometry_timer.timeout.connect(self.save_window_geometry)
         self.activation.connect(self.reveal)
         self.hotkey.connect(self.on_hotkey, Qt.ConnectionType.QueuedConnection)
         title = f"QDeck {APP_VERSION}"
         self.setWindowTitle(f"{title} · PL1 测试版" if qdeck_cpu_pl1_test.enabled() else title)
         self.setWindowIcon(self.app_icon())
-        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, False)
-        self.set_compact_size()
+        self.restore_window_layout()
         self.set_theme(self.cfg.get("ui", "color_mode", default="system"), persist=False)
         self.build()
         self.energy_saver_changed.connect(self.set_energy_saver, Qt.ConnectionType.QueuedConnection)
@@ -242,38 +245,79 @@ class Window(QWidget):
         self.clock.start()
         self.run_io(self.start_monitor, self.monitor_ready)
 
-    def set_compact_size(self, area=None):
-        if area is None:
-            area = self.screen().availableGeometry()
-        self.setFixedSize(min(1090, area.width() - 16), min(680, area.height() - 48))
+    def set_compact_minimum(self, area):
+        self.setMinimumSize(min(900, area.width() - 16), min(560, area.height() - 48))
+
+    def restore_window_layout(self):
+        area = self.screen().availableGeometry()
+        self.set_compact_minimum(area)
+        self.resize(min(1090, area.width() - 16), min(680, area.height() - 48))
+        if self.options.sim or self.options.benchmark:
+            return
+        saved = self.cfg.get("window", "qt_geometry", default="")
+        if isinstance(saved, str) and saved.isascii() and saved:
+            if self.restoreGeometry(QByteArray.fromHex(saved.encode("ascii"))):
+                return
+        legacy = self.cfg.get("window", "geometry", default="")
+        match = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", str(legacy))
+        if match:
+            width, height, x, y = (int(part.removeprefix("+")) for part in match.groups())
+            screen = QApplication.screenAt(QPoint(x, y)) or self.screen()
+            self.place_compact_window(QRect(x, y, width, height), screen.availableGeometry())
+        if self.cfg.get("window", "zoomed", default=False):
+            self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+
+    def save_window_geometry(self):
+        if (not self.options.sim and not self.options.benchmark and self.isVisible()
+                and not self.isFullScreen() and not self.isMinimized() and not self.restoring_compact):
+            self.cfg.set(bytes(self.saveGeometry().toHex()).decode("ascii"), "window", "qt_geometry")
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.window_geometry_timer.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.window_geometry_timer.start()
 
     def toggle_fullscreen(self):
         if self.restoring_compact:
             return
         if self.isFullScreen():
-            self.restoring_compact = True
-            self.showNormal()
-            QTimer.singleShot(0, self, self.restore_compact_geometry)
+            if self.fullscreen_from_maximized:
+                self.set_compact_minimum(self.screen().availableGeometry())
+                self.showMaximized()
+            else:
+                self.restoring_compact = True
+                self.showNormal()
+                QTimer.singleShot(0, self, self.restore_compact_geometry)
         else:
+            self.save_window_geometry()
+            self.fullscreen_from_maximized = self.isMaximized()
             self.compact_geometry = QRect(self.geometry())
             self.setMinimumSize(0, 0)
-            self.setMaximumSize(16777215, 16777215)
             self.showFullScreen()
         self.update_window_button()
 
     def restore_compact_geometry(self):
-        self.restoring_compact = False
         geometry = self.compact_geometry or self.geometry()
         screen = QApplication.screenAt(geometry.center()) or self.screen()
-        area = screen.availableGeometry()
-        self.set_compact_size(area)
+        self.place_compact_window(geometry, screen.availableGeometry())
+        self.restoring_compact = False
+
+    def place_compact_window(self, geometry, area):
+        self.set_compact_minimum(area)
         handle = self.windowHandle()
-        margins = handle.frameMargins()
-        x = max(area.left() + margins.left(),
-                min(geometry.x(), area.x() + area.width() - self.width() - margins.right()))
-        y = max(area.top() + margins.top(),
-                min(geometry.y(), area.y() + area.height() - self.height() - margins.bottom()))
-        self.setGeometry(x, y, self.width(), self.height())
+        if handle is None:
+            left, top, right, bottom = 8, 40, 8, 8
+        else:
+            margins = handle.frameMargins()
+            left, top, right, bottom = margins.left(), margins.top(), margins.right(), margins.bottom()
+        width = max(self.minimumWidth(), min(geometry.width(), area.width() - left - right))
+        height = max(self.minimumHeight(), min(geometry.height(), area.height() - top - bottom))
+        x = max(area.left() + left, min(geometry.x(), area.x() + area.width() - width - right))
+        y = max(area.top() + top, min(geometry.y(), area.y() + area.height() - height - bottom))
+        self.setGeometry(x, y, width, height)
 
     def leave_fullscreen(self):
         if self.isFullScreen():
@@ -399,6 +443,8 @@ class Window(QWidget):
         page = self.pages[index]
         with crossfade(self.stack):
             self.stack.setCurrentWidget(page)
+            if getattr(self, "active_page", None) == HISTORY:
+                self.release_history_plot_data()
             tab = self.nav.button(index)
             tab.setChecked(True)
             self.navigation.select(tab)
@@ -960,6 +1006,11 @@ class Window(QWidget):
                 self.last_chart = None
                 self.refresh_view()
 
+    def release_history_plot_data(self):
+        self.history_plot.set_series([], self.history_plot.window)
+        self.history_fans.set_series([], self.history_fans.window)
+        self.last_chart = None
+
     def charts(self, minutes):
         samples, version = self.history.snapshot()
         revision = (version, minutes, self.unit(), int(time.monotonic() // 30))
@@ -1055,9 +1106,16 @@ class Window(QWidget):
 
     def update_status(self):
         if self.worker and not self.quitting:
-            self.update_device_controls()
-            status = "只读监控" if self.ec.dry_run else "跟随曲线"
-            if not self.ec.dry_run and not self.ec.can_control:
+            available, following = self.fan_control_state()
+            self.update_device_controls((available, following))
+            status = "跟随曲线" if following else "只读监控"
+            if self.fan_restore_pending:
+                status = "正在交还风扇控制权"
+            elif not self.fan_restore_confirmed:
+                status = "风扇恢复未确认"
+            elif not self.worker.running:
+                status = "监控已停止"
+            elif not self.ec.dry_run and not available:
                 status = "EC 暂不可用"
             detail = self.ec.probe_msg if self.ec.native and self.ec.last_probe_failure else self.worker.status
             latest = self.worker.latest
@@ -1127,8 +1185,6 @@ class Window(QWidget):
         message = ""
         if fused:
             message = ("EC 保护 · 自动调度未确认" if result is False else "EC 保护已触发")
-            if hasattr(self, "control_group"):
-                self.control_group.buttons()[0].setChecked(True)
             if result is not None and not self.fuse_warned:
                 self.fuse_warned = True
                 text = ("QDeck 已停止写入，已确认恢复本机自动调度。" if result else
@@ -1277,9 +1333,15 @@ class Window(QWidget):
             self.notification = None
 
     def minimize_to_tray(self):
-        if not self.tray or self.quitting:
+        if self.quitting:
+            return
+        self.save_window_geometry()
+        if not self.tray:
+            self.showMinimized()
             return
         self.hide()
+        if self.active_page == HISTORY:
+            self.release_history_plot_data()
         if not self.tray_hint_shown:
             self.tray_hint_shown = True
             self.show_toast("QDeck 已收进托盘。点击托盘图标可打开。")
@@ -1297,7 +1359,12 @@ class Window(QWidget):
 
     def on_hotkey(self, name):
         if name == "toggle_window":
-            self.minimize_to_tray() if self.isVisible() and self.tray else self.reveal()
+            if self.isVisible() and not self.isMinimized():
+                self.minimize_to_tray()
+            else:
+                self.reveal()
+        elif name == "minimize_tray":
+            self.minimize_to_tray()
         elif name == "toggle_fullscreen":
             if not self.isVisible() or self.isMinimized():
                 self.reveal()
@@ -1306,20 +1373,20 @@ class Window(QWidget):
             self.apply_now()
         elif name == "toggle_keyblock":
             self.toggle_keyblock()
+        elif name == "toggle_camera":
+            self.toggle_camera()
 
     def closeEvent(self, event):
         if self.exit_allowed:
             event.accept()
             return
         event.ignore()
-        if self.tray and not self.quitting:
-            self.minimize_to_tray()
-        else:
-            self.shutdown()
+        self.shutdown()
 
     def shutdown(self):
         if self.quitting:
             return
+        self.save_window_geometry()
         if self.cpu_pl1_test is not None:
             self.cpu_pl1_test.cancel()
         if self.monitor_starting:
@@ -1634,13 +1701,12 @@ class Window(QWidget):
         frame, box = card("风扇调度")
         supported = self.device_profile.has_fan_control
         native = self.device_profile.uses_native_fan_control
-        requires_checks = self.device_profile.requires_session_arm
         follow_text = "测试风扇曲线" if native else "跟随曲线"
         if not supported:
             follow_text = "跟随曲线不可用"
+        available, following = self.fan_control_state()
         self.control_group = segmented(box, ((True, "只读监控"), (False, follow_text)),
-                                       requires_checks or not supported or self.cfg.get("control", "dry_run"),
-                                       self.change_mode)
+                                       not following, self.change_mode)
         follow = self.control_group.buttons()[1]
         if not supported:
             follow.setEnabled(False)
@@ -1653,28 +1719,40 @@ class Window(QWidget):
             self.control_readiness = label("正在检查风扇控制通道…", "muted")
             self.control_readiness.setWordWrap(True)
             box.addWidget(self.control_readiness)
-        self.update_device_controls()
+        self.update_device_controls((available, following))
         return frame
 
-    def update_device_controls(self):
+    def fan_control_state(self):
+        available = bool(self.ec and self.worker and self.worker.running and self.device_profile.has_fan_control
+                         and not self.options.dry_run and not self.fan_restore_pending
+                         and self.fan_restore_confirmed and self.ec.can_control)
+        return available, available and not self.ec.dry_run
+
+    def update_device_controls(self, control_state=None):
         if self.light_panel is not None:
             ready = bool(self.ec and self.ec.can_change_lights and not self.options.dry_run)
             self.light_apply.setVisible(ready)
             self.light_apply.setEnabled(ready and not self.light_write_pending)
             self.light_status.setText("亮度、灯效和恢复默认用于预览" if ready else "灯光预览")
-        if self.ec and self.device_profile.has_fan_control and hasattr(self, "control_group"):
+        if self.device_profile.has_fan_control and hasattr(self, "control_group"):
             read_only, follow = self.control_group.buttons()
-            ready = self.ec.can_control and not self.options.dry_run
-            follow.setEnabled(read_only.isEnabled() and ready)
-            if self.options.dry_run:
+            available, following = self.fan_control_state() if control_state is None else control_state
+            read_only.setEnabled(not self.fan_restore_pending)
+            follow.setEnabled(available)
+            (follow if following else read_only).setChecked(True)
+            if self.fan_restore_pending:
+                text = "正在交还风扇控制权…"
+            elif not self.fan_restore_confirmed:
+                text = "风扇恢复未确认。点击「只读监控」重试交还。"
+            elif self.options.dry_run:
                 text = "当前会话仅监控。"
-            elif ready and self.device_profile.requires_session_arm:
+            elif self.ec is None:
+                text = "正在检查风扇控制通道…"
+            elif available and self.device_profile.requires_session_arm:
                 text = "通道已就绪。每次启动后均可手动启用跟随曲线。"
             else:
                 text = self.ec.probe_msg
             self.control_readiness.setText(text)
-            if not ready or self.ec.dry_run:
-                read_only.setChecked(True)
 
     def light_settings(self):
         frame, box = card("灯光")
@@ -1783,57 +1861,70 @@ class Window(QWidget):
         if not self.device_profile.has_fan_control:
             self.control_group.buttons()[0].setChecked(True)
             return
-        previous = self.ec.dry_run if self.ec else True
+        available, following = self.fan_control_state()
+        self.update_device_controls((available, following))
+        if self.fan_restore_pending or (following and not dry):
+            return
         if self.options.sim or self.options.dry_run or not self.ec or not self.worker or not self.worker.running:
-            self.control_group.buttons()[0 if previous else 1].setChecked(True)
             MessageDialog.information(self, "只读监控", "当前会话只能监控。")
             return
+        if dry and self.ec.dry_run and not self.ec.restore_required and self.fan_restore_confirmed:
+            return
         if not dry:
-            if not self.ec.can_control:
-                self.control_group.buttons()[0].setChecked(True)
+            if not available:
                 MessageDialog.warning(self, "风扇调度", self.ec.probe_msg)
                 return
             title = "测试风扇接管" if self.device_profile.requires_session_arm else "接管风扇"
             if MessageDialog.question(self, title, "允许 QDeck 按曲线控制风扇？",
                                     defaultButton=MessageDialog.StandardButton.No) != MessageDialog.StandardButton.Yes:
-                self.control_group.buttons()[0].setChecked(True)
                 return
         if not self.ec.set_session_follow(not dry) and not dry:
-            self.control_group.buttons()[0].setChecked(True)
+            self.update_device_controls()
             MessageDialog.warning(self, "风扇调度", self.ec.probe_msg)
             return
         if not dry:
             self.cfg.set(True, "control", "write_enabled", save=False)
         self.cfg.set(dry, "control", "dry_run")
         if dry:
-            for choice in self.control_group.buttons():
-                choice.setEnabled(False)
+            self.fan_restore_pending = True
+
             # restore_auto 等待当前写入结束，再确认是否需要交还。
-            self.run_io(self.ec.restore_auto, self.report_restore)
+            def restore():
+                try:
+                    return self.ec.restore_auto()
+                except Exception:
+                    qdeck_data.Log.exception("交还风扇控制权")
+                    return False
+
+            self.run_io(restore, self.report_restore)
         self.update_status()
 
     def report_restore(self, ok):
-        for choice in self.control_group.buttons():
-            choice.setEnabled(True)
-        self.control_group.buttons()[1].setEnabled(ok and self.ec.can_control)
+        self.fan_restore_pending = False
+        self.fan_restore_confirmed = bool(ok)
+        self.update_status()
         if ok:
             self.feedback.setText("已交还风扇控制权")
         else:
             MessageDialog.warning(self, "风扇恢复未确认", "请查看运行日志，确认本机是否已恢复自动调度。")
+
+    def config_switch(self, section, key, caption="", *, available=True):
+        control = Switch(caption)
+        control.setEnabled(available)
+        control.setChecked(available and bool(self.cfg.get(section, key)))
+        control.toggled.connect(lambda value: self.cfg.set(value, section, key))
+        return control
 
     def performance_settings(self):
         frame, box = card("性能联动")
         for key, text in (("enabled", "监测电源方案"), ("auto_fan", "随电源方案切换风扇曲线"),
                           ("auto_ac", "拔电切办公，插电恢复"),
                           ("ec_switch", "固件功耗联动（手动确认）")):
-            checked = Switch()
-            checked.setAccessibleName(text)
             available = key != "ec_switch" or qdeck_hardware.GmWmiSensors.CODE_MODE in self.device_profile.firmware_writes
-            checked.setEnabled(available)
-            checked.setChecked(available and self.cfg.get("perf_mode", key))
+            checked = self.config_switch("perf_mode", key, available=available)
+            checked.setAccessibleName(text)
             if not available:
                 checked.setToolTip(self.device_profile.status)
-            checked.toggled.connect(lambda value, key=key: self.cfg.set(value, "perf_mode", key))
             setting_row(box, text, checked, last=key == "ec_switch")
         return frame
 
@@ -1950,30 +2041,23 @@ class Window(QWidget):
         box.setContentsMargins(0, 0, 0, 0)
         sampling, sampling_rows = card("采样与写入")
         protection, protection_rows = card("EC 保护")
-        for name, text, low, high, step in (
-            ("poll_ms", "采样间隔（毫秒）", 500, 10000, 250),
-            ("hysteresis_pct", "写入死区（%）", 0, 20, 1),
-            ("ec_fuse_count", "熔断事件阈值", 1, 30, 1),
-            ("ec_fuse_window_min", "熔断窗口（分钟）", 1, 1440, 1),
-        ):
-            control = QSpinBox(minimum=low, maximum=high, singleStep=step)
+
+        def bind(name, control):
             control.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
             control.setMinimumWidth(90)
             control.setValue(self.cfg.get("control", name))
-            control.editingFinished.connect(lambda name=name, widget=control:
-                                            self.change_ec_setting(name, widget.value()))
-            if name == "poll_ms":
-                reset = button("机型默认", lambda checked=False, widget=control: self.use_default_sampling(widget))
-                reset.setToolTip(f"应用 {self.device_profile.default_poll_ms} 毫秒采样间隔")
-                setting_row(sampling_rows, text, control, reset)
-            else:
-                setting_row(protection_rows if name.startswith("ec_fuse") else sampling_rows, text, control)
-        gap = QDoubleSpinBox(minimum=0.5, maximum=60, singleStep=0.5, decimals=1)
-        gap.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        gap.setMinimumWidth(90)
-        gap.setValue(self.cfg.get("control", "ec_write_min_gap_s"))
-        gap.editingFinished.connect(lambda: self.change_ec_setting("ec_write_min_gap_s", gap.value()))
-        setting_row(sampling_rows, "最小写入间隔（秒）", gap, last=True)
+            control.editingFinished.connect(lambda: self.change_ec_setting(name, control.value()))
+            return control
+
+        interval = bind("poll_ms", QSpinBox(minimum=500, maximum=10000, singleStep=250))
+        reset = button("机型默认", lambda: self.use_default_sampling(interval))
+        reset.setToolTip(f"应用 {self.device_profile.default_poll_ms} 毫秒采样间隔")
+        setting_row(sampling_rows, "采样间隔（毫秒）", interval, reset)
+        setting_row(sampling_rows, "写入死区（%）", bind("hysteresis_pct", QSpinBox(minimum=0, maximum=20)))
+        setting_row(sampling_rows, "最小写入间隔（秒）", bind(
+            "ec_write_min_gap_s", QDoubleSpinBox(minimum=0.5, maximum=60, singleStep=0.5, decimals=1)), last=True)
+        setting_row(protection_rows, "熔断事件阈值", bind("ec_fuse_count", QSpinBox(minimum=1, maximum=30)))
+        setting_row(protection_rows, "熔断窗口（分钟）", bind("ec_fuse_window_min", QSpinBox(minimum=1, maximum=1440)))
         fuse = Switch()
         fuse.setChecked(self.cfg.get("control", "ec_fuse_enabled"))
         fuse.toggled.connect(lambda on: self.change_ec_setting("ec_fuse_enabled", on))
@@ -2020,14 +2104,8 @@ class Window(QWidget):
     def key_settings(self):
         frame, box = card("按键屏蔽")
         for key, caption, _ in qdeck_windows.KEY_BLOCK_ITEMS:
-            check = Switch(caption)
-            check.setChecked(self.cfg.get("keys", key))
-            check.toggled.connect(lambda value, key=key: self.cfg.set(value, "keys", key))
-            box.addWidget(check)
-        startup = Switch("启动时启用")
-        startup.setChecked(self.cfg.get("keys", "block_on_start"))
-        startup.toggled.connect(lambda value: self.cfg.set(value, "keys", "block_on_start"))
-        box.addWidget(startup)
+            box.addWidget(self.config_switch("keys", key, caption))
+        box.addWidget(self.config_switch("keys", "block_on_start", "启动时启用"))
         row(box, button("启用 / 停用", self.toggle_keyblock))
         return frame
 
@@ -2211,8 +2289,9 @@ class Window(QWidget):
 
     def hotkey_values(self):
         values = dict(self.cfg.get("hotkeys", default={}))
-        if "toggle_fullscreen" not in values and not values.get("toggle_window"):
-            values["toggle_window"] = values.get("minimize_tray", "")
+        toggle = values.get("toggle_window", "")
+        if toggle and qdeck_windows.parse_hotkey(toggle) == qdeck_windows.parse_hotkey(values.get("minimize_tray", "")):
+            values["minimize_tray"] = ""
         return values
 
     def register_hotkeys(self):
@@ -2422,10 +2501,7 @@ class Window(QWidget):
         self.refresh_process_memory()
         row(box, button("刷新", self.refresh_process_memory),
             button("整理工作集", self.trim_memory_now))
-        startup = Switch("启动后整理一次")
-        startup.setChecked(self.cfg.get("mem", "trim_on_start", default=False))
-        startup.toggled.connect(lambda checked: self.cfg.set(checked, "mem", "trim_on_start"))
-        box.addWidget(startup)
+        box.addWidget(self.config_switch("mem", "trim_on_start", "启动后整理一次"))
         hint = label("整理后，程序需要的内存页会按需重新载入。", "muted")
         hint.setWordWrap(True)
         box.addWidget(hint)
@@ -2514,161 +2590,16 @@ class Window(QWidget):
         self.run_io(save, lambda _result: self.feedback.setText("机型适配包已导出"))
 
     def about_settings(self):
-        from PySide6.QtNetwork import (
-            QNetworkAccessManager, QNetworkProxyFactory, QNetworkProxyQuery, QNetworkReply,
-            QNetworkRequest,
-        )
-        from qdeck_contact import CONTACT_EMAIL, ContactDialog
-        from qdeck_updates import LATEST_RELEASE_API, RELEASES_URL, SETUP_NAME, installed_build, newer_release, release_setup
+        from qdeck_update_panel import about_panel
 
-        frame, box = card(f"QDeck {APP_VERSION}")
-        box.addWidget(label("广达第三方控制台", "muted"))
-        status = label("", "muted")
-        status.setWordWrap(True)
-        network = QNetworkAccessManager(frame)
-        asset = None
+        def can_install():
+            return not self.quitting and self.update_installer is None and self.data_destination is None
 
-        def contact():
-            ContactDialog(self, version=APP_VERSION, model=self.model, board=self.device_profile.board).exec()
+        def install_downloaded(destination):
+            self.update_installer = destination
+            self.shutdown()
 
-        def open_release():
-            tag = release.property("tag")
-            page = f"{RELEASES_URL}/tag/{tag}" if tag else RELEASES_URL
-            if not QDesktopServices.openUrl(QUrl(page)):
-                status.setText("无法打开浏览器。")
-
-        def finished(reply):
-            nonlocal asset
-            code = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-            error = reply.error()
-            rate_limited = code == 429 or (code == 403 and reply.rawHeader("X-RateLimit-Remaining") == b"0")
-            body = bytes(reply.readAll())
-            reply.deleteLater()
-            check.setEnabled(True)
-            if error != QNetworkReply.NetworkError.NoError:
-                qdeck_data.Log.write(f"[update] GitHub HTTP {code or '—'} · {error.name}")
-                if code == 404:
-                    status.setText("GitHub 暂无可读取的公开发布。")
-                elif rate_limited:
-                    status.setText("GitHub 请求次数已达上限，可打开发布页查看版本。")
-                elif code:
-                    status.setText(f"GitHub 返回 HTTP {code}，可打开发布页查看版本。")
-                elif error in (QNetworkReply.NetworkError.TimeoutError,
-                               QNetworkReply.NetworkError.OperationCanceledError):
-                    status.setText("连接 GitHub 超时，可打开发布页查看版本。")
-                elif error == QNetworkReply.NetworkError.SslHandshakeFailedError:
-                    status.setText("GitHub 安全连接建立失败，可打开发布页查看版本。")
-                else:
-                    status.setText("无法连接 GitHub，可打开发布页查看版本。")
-                return
-            try:
-                tag = newer_release(body, APP_VERSION)
-                asset = release_setup(body, tag) if tag else None
-            except ValueError:
-                status.setText("无法识别 GitHub 返回的版本信息。")
-                return
-            status.setText(f"发现新版 {tag.removeprefix('v')}" if tag else "当前已是最新正式版。")
-            if tag:
-                release.setProperty("tag", tag)
-                release.setText("查看新版")
-                install.setVisible(bool(asset and installed_build() and not (self.options.sim or self.options.benchmark)))
-
-        def request_for(url):
-            proxies = QNetworkProxyFactory.systemProxyForQuery(QNetworkProxyQuery(url))
-            if proxies:
-                network.setProxy(proxies[0])
-            request = QNetworkRequest(url)
-            request.setRawHeader(b"User-Agent", b"QDeck")
-            return request
-
-        def check_for_updates():
-            check.setEnabled(False)
-            release.setProperty("tag", None)
-            release.setText("打开发布页")
-            install.hide()
-            status.setText("正在检查 GitHub 发布…")
-            request = request_for(QUrl(LATEST_RELEASE_API))
-            request.setRawHeader(b"Accept", b"application/vnd.github+json")
-            request.setTransferTimeout(15000)
-            request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
-                                 QNetworkRequest.RedirectPolicy.SameOriginRedirectPolicy)
-            reply = network.get(request)
-            reply.finished.connect(lambda: finished(reply))
-
-        def install_update():
-            if not asset or self.quitting or self.update_installer is not None or not installed_build():
-                return
-            directory = Path(os.environ.get("LOCALAPPDATA") or qdeck_data.app_data_dir()) / "QDeck" / "updates"
-            try:
-                directory.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                status.setText("无法创建更新目录。可从发布页下载安装包。")
-                return
-            destination = directory / SETUP_NAME
-            output = QSaveFile(str(destination), frame)
-            if not output.open(QIODevice.OpenModeFlag.WriteOnly):
-                output.deleteLater()
-                status.setText("无法写入更新目录。可从发布页下载安装包。")
-                return
-            check.setEnabled(False)
-            install.setEnabled(False)
-            status.setText("正在下载更新…")
-            candidate = asset
-            digest = hashlib.sha256()
-            received = 0
-            valid = True
-            request = request_for(QUrl(candidate.url))
-            request.setTransferTimeout(30_000)
-            request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
-                                 QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
-            reply = network.get(request)
-            reply.setReadBufferSize(256 * 1024)
-
-            def read_chunk():
-                nonlocal received, valid
-                if not valid:
-                    return
-                chunk = reply.readAll()
-                received += chunk.size()
-                if received > candidate.size or output.write(chunk) != chunk.size():
-                    valid = False
-                    reply.abort()
-                    return
-                digest.update(bytes(chunk))
-                status.setText(f"正在下载更新… {received * 100 // candidate.size}%")
-
-            def complete_download():
-                read_chunk()
-                success = (valid and reply.error() == QNetworkReply.NetworkError.NoError
-                           and received == candidate.size and digest.hexdigest() == candidate.sha256
-                           and output.commit())
-                if not success:
-                    output.cancelWriting()
-                    qdeck_data.Log.write(f"[update] {received}/{candidate.size} B · {reply.error().name} · 校验或下载未完成")
-                reply.deleteLater()
-                output.deleteLater()
-                check.setEnabled(True)
-                install.setEnabled(True)
-                if success and not self.quitting and self.data_destination is None:
-                    status.setText("下载并校验完成，正在退出以安装更新…")
-                    self.update_installer = destination
-                    self.shutdown()
-                elif not success:
-                    status.setText("下载或校验失败。可以重试，或打开发布页。")
-
-            reply.readyRead.connect(read_chunk)
-            reply.finished.connect(complete_download)
-
-        check = button("检查更新", check_for_updates)
-        release = button("打开发布页", open_release)
-        install = button("立即更新", install_update)
-        install.setToolTip("下载并核验安装包后，QDeck 会退出并原地升级。")
-        email = button("联系作者", contact)
-        email.setToolTip(CONTACT_EMAIL)
-        row(box, check, install, release, email)
-        install.hide()
-        box.addWidget(status)
-        return frame
+        return about_panel(self, APP_VERSION, can_install=can_install, install_downloaded=install_downloaded)
 
     def help_page(self):
         page, main = scroll_page()

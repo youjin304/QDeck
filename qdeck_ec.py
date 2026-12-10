@@ -565,14 +565,23 @@ class ControlWorker:
 
     @property
     def running(self) -> bool:
-        return not self._stop_requested.is_set()
+        return bool(not self._stop_requested.is_set() and self.thread and self.thread.is_alive())
 
     def start(self) -> None:
         if self.thread is not None and self.thread.is_alive():
             return
         self._stop_requested.clear()
-        self.thread = threading.Thread(target=self._run, name="fan-control", daemon=True)
+        self.thread = threading.Thread(target=self._run_monitor, name="fan-control", daemon=True)
         self.thread.start()
+
+    def _run_monitor(self) -> None:
+        try:
+            self._run()
+        except Exception:
+            self._stop_requested.set()
+            self.status = "采样线程发生错误，见运行日志"
+            Log.exception("硬件监控线程")
+            self.ec.firmware_sample_failed()
 
     def stop(self, restore: bool = True) -> bool:
         """停止采集线程；restore=True 时把风扇交回 EC，返回是否确认成功。"""

@@ -7,7 +7,7 @@ import re
 import threading
 
 from qdeck_data import Log, app_data_dir, config_path, resource_dir, script_dir
-from qdeck_windows import HOTKEY_ACTIONS, KEY_BLOCK_ITEMS, QT_HOTKEY_ACTIONS, parse_hotkey
+from qdeck_windows import KEY_BLOCK_ITEMS, QT_HOTKEY_ACTIONS, parse_hotkey
 
 
 CONFIG_VERSION = 6
@@ -315,7 +315,7 @@ class ConfigStore:
             hk = {}
             d["hotkeys"] = hk
         hk["enabled"] = bool(hk.get("enabled", True))
-        for _action, _label, _hint in QT_HOTKEY_ACTIONS + (HOTKEY_ACTIONS[2],):
+        for _action, _label, _hint in QT_HOTKEY_ACTIONS:
             if _action in hk:
                 text = str(hk[_action] or "").strip()
                 hk[_action] = text if parse_hotkey(text)[1] else ""
