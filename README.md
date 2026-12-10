@@ -6,7 +6,7 @@
 
 ## 下载
 
-**当前版本 5.35.5** · [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.5/QDeckSetup.exe) · [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.5/QDeck-5.35.5-portable.zip) · [更新记录](https://github.com/youjin304/QDeck/releases)
+**当前版本 5.35.6** · [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.6/QDeckSetup.exe) · [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.6/QDeck-5.35.6-portable.zip) · [更新记录](https://github.com/youjin304/QDeck/releases)
 
 安装版直接运行 `QDeckSetup.exe`。便携版完整解压后运行 `QDeck.exe`。两个包均包含运行依赖和 `ec-probe`，可直接使用随包组件。
 

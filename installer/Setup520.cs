@@ -4,10 +4,10 @@ using System.IO;
 using System.Reflection;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("QDeck 5.35.5 Setup")]
+[assembly: AssemblyTitle("QDeck 5.35.6 Setup")]
 [assembly: AssemblyProduct("QDeck")]
-[assembly: AssemblyFileVersion("5.35.5.0")]
-[assembly: AssemblyInformationalVersion("5.35.5")]
+[assembly: AssemblyFileVersion("5.35.6.0")]
+[assembly: AssemblyInformationalVersion("5.35.6")]
 
 internal static class Setup520
 {

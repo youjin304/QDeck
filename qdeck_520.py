@@ -49,7 +49,7 @@ from qdeck_widgets import (
 )
 
 
-APP_VERSION = "5.35.5"
+APP_VERSION = "5.35.6"
 TEXT_SIZES = (80, 90, 100, 110, 125, 140)
 FAN_CONTROL_UNAVAILABLE = "风扇由固件调速。当前机型的写入通道尚未验证，无法启用跟随曲线。"
 THEMES = (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"), ("custom", "自定义"))
@@ -1957,14 +1957,16 @@ class Window(QWidget):
         if self.options.sim or self.options.benchmark:
             MessageDialog.information(self, "性能模式", "当前会话无法切换系统性能模式。")
             return
-        source = self.firmware_backend() if manual else None
-        if source is None and key == current:
-            return
         name = qdeck_windows.PERF_MODE_INFO[key][0]
+        if key == current:
+            if manual:
+                self.show_toast(f"已经在「{name}」了")
+            return
         if key in qdeck_windows.BATTERY_BLOCKED_MODES and qdeck_windows.on_battery():
             if manual:
                 MessageDialog.warning(self, "性能模式", f"「{name}」需要连接电源。")
             return
+        source = self.firmware_backend() if manual else None
         if source is not None and MessageDialog.question(
                 self, "切换性能模式", f"切换到「{name}」并写入固件功耗档位？",
                 defaultButton=MessageDialog.StandardButton.No) != MessageDialog.StandardButton.Yes:
@@ -1976,10 +1978,12 @@ class Window(QWidget):
                     lambda result: self.performance_finished(result, name, manual, source is not None))
 
     def switch_performance(self, key, source):
+        if key == self.current_performance():
+            return None, ""
         needs_ac = key in qdeck_windows.BATTERY_BLOCKED_MODES
         if needs_ac and qdeck_windows.on_battery():
             return False, "切换前已断开电源。"
-        if key != self.current_performance() and not qdeck_windows.set_active_power_scheme(qdeck_windows.PERF_MODE_INFO[key][1]):
+        if not qdeck_windows.set_active_power_scheme(qdeck_windows.PERF_MODE_INFO[key][1]):
             return False, "系统未能切换电源方案。请确认已安装 ControlCenter 的电源方案。"
         if source is None:
             return True, ""
@@ -2003,7 +2007,9 @@ class Window(QWidget):
         ok, message = result
         self.show_performance(self.current_performance())
         self.next_perf = 0
-        if message and manual:
+        if ok is None and manual:
+            self.show_toast(f"已经在「{name}」了")
+        elif message and manual:
             MessageDialog.warning(self, "性能模式", message)
         elif ok:
             label = "固件功耗档位" if firmware else "电源方案"
