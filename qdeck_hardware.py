@@ -943,15 +943,14 @@ def ssd_temp_c(min_interval_s: float = 60.0):
     return None
 
 
-_ACPI_TZ_CACHE = [0.0, None]      # [上次取值时刻, 温度C]
+_ACPI_TZ_CACHE = [None, None]     # [上次查询结束的单调时间, 温度C]
 
 
 def acpi_thermal_zone_c(min_interval_s: float = 300.0):
     """低频缓存 ACPI 热区温度，限制对 EC 的读取压力。"""
-    import time as _tm
-    now = _tm.time()
-    if _ACPI_TZ_CACHE[1] is not None and now - _ACPI_TZ_CACHE[0] < min_interval_s:
-        return _ACPI_TZ_CACHE[1]
+    previous, cached = _ACPI_TZ_CACHE
+    if previous is not None and time.monotonic() - previous < min_interval_s:
+        return cached
     val = None
     # ★ 走已经加载好的 .NET（pythonnet），不起任何子进程 ★
     # GmWmiSensors 为了读固件通道已经 import clr 了，这里复用同一个 CLR，
@@ -973,8 +972,7 @@ def acpi_thermal_zone_c(min_interval_s: float = 300.0):
             val = round(k10 / 10.0 - 273.15, 1)
     except Exception:
         val = None
-    _ACPI_TZ_CACHE[0] = now
-    _ACPI_TZ_CACHE[1] = val
+    _ACPI_TZ_CACHE[:] = (time.monotonic(), val)
     return val
 
 

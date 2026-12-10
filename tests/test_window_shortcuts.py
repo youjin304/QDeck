@@ -26,11 +26,14 @@ class WindowShortcutTests(unittest.TestCase):
         event.ignore.assert_called_once_with()
         window.shutdown.assert_called_once_with()
 
-    def test_minimize_keeps_running_and_hides_to_tray(self):
-        window = SimpleNamespace(quitting=False, tray=Mock(), tray_hint_shown=True, active_page=0,
-                                 hide=Mock(), save_window_geometry=Mock(), showMinimized=Mock())
+    def test_each_minimize_hides_to_tray_and_shows_a_notice(self):
+        window = SimpleNamespace(quitting=False, tray=Mock(), active_page=0, hide=Mock(),
+                                 save_window_geometry=Mock(), showMinimized=Mock(), show_toast=Mock())
         Window.minimize_to_tray(window)
-        window.hide.assert_called_once_with()
+        Window.minimize_to_tray(window)
+
+        self.assertEqual(window.hide.call_count, 2)
+        self.assertEqual(window.show_toast.call_count, 2)
         window.showMinimized.assert_not_called()
 
     def test_minimize_falls_back_to_taskbar_when_tray_is_unavailable(self):

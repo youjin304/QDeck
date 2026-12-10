@@ -6,7 +6,7 @@
 
 ## 下载
 
-**当前版本 5.35.6** · [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.6/QDeckSetup.exe) · [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.6/QDeck-5.35.6-portable.zip) · [更新记录](https://github.com/youjin304/QDeck/releases)
+**当前版本 5.35.7** · [安装版](https://github.com/youjin304/QDeck/releases/download/v5.35.7/QDeckSetup.exe) · [便携版](https://github.com/youjin304/QDeck/releases/download/v5.35.7/QDeck-5.35.7-portable.zip) · [更新记录](https://github.com/youjin304/QDeck/releases)
 
 安装版直接运行 `QDeckSetup.exe`。便携版完整解压后运行 `QDeck.exe`。两个包均包含运行依赖和 `ec-probe`，可直接使用随包组件。
 
@@ -32,6 +32,8 @@
 - 「设置 → 显示与文字」可打开原厂独显直连 / 混合模式入口。「设置 → 开机自启」可管理已识别的原厂登录任务。 [开机自启排查](docs/开机自启.md)
 
 ## 反馈
+
+「概览 → EC 诊断 → 温控回放」可查看 Windows ACPI 13 或 15 事件前后各 15 秒内已保留的温度、风扇和同期操作记录。
 
 新机型适配用「概览 → 设备详情」导出 JSON 适配包。EC 超时或运行异常用「设置 → 数据与诊断」导出报告，并附上当时的操作。可以提交 Issue，也可以从「设置 → 关于 QDeck」联系作者。 [提交 Issue](https://github.com/youjin304/QDeck/issues)
 

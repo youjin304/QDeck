@@ -44,12 +44,15 @@ from qdeck_dialogs import MessageDialog, PanelDialog, dialog_color, dialog_file,
 from qdeck_power import EnergySaverNotifications
 from qdeck_widgets import (
     AnimatedMenu, ComboBox, CurvePlot, LightingPreview, Navigation, OverviewIcon, PeripheralControl,
-    Plot, Switch, button, card, colors, crossfade, fade_window, glyph_icon, label, motion_enabled,
+    Plot, Switch, button, card, colors, fade_window, glyph_icon, label, motion_enabled,
     row, setting_row, stylesheet,
 )
 
 
-APP_VERSION = "5.35.6"
+APP_VERSION = "5.35.7"
+NO_FAILURE_RESULT = object()
+UI_REFRESH_MS = 300
+TRAY_REFRESH_MS = 1000
 TEXT_SIZES = (80, 90, 100, 110, 125, 140)
 FAN_CONTROL_UNAVAILABLE = "风扇由固件调速。当前机型的写入通道尚未验证，无法启用跟随曲线。"
 THEMES = (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"), ("custom", "自定义"))
@@ -202,7 +205,6 @@ class Window(QWidget):
         self.cpu_pl1_test = None
         self.previous_scheme = ""
         self.tray = None
-        self.tray_hint_shown = False
         self.notification = None
         self.touchpad_target = None
         self.camera_pending = False
@@ -240,10 +242,10 @@ class Window(QWidget):
             QTimer.singleShot(0, self, self.poll_ec_events)
         elif options.benchmark:
             self.build_tray()
-        self.clock = QTimer(self, interval=300)
+        self.clock = QTimer(self, interval=UI_REFRESH_MS)
         self.clock.timeout.connect(self.tick)
         self.clock.start()
-        self.run_io(self.start_monitor, self.monitor_ready)
+        self.run_io(self.start_monitor, self.monitor_ready, failure_result=None)
 
     def set_compact_minimum(self, area):
         self.setMinimumSize(min(900, area.width() - 16), min(560, area.height() - 48))
@@ -374,8 +376,18 @@ class Window(QWidget):
         elif result is not None and not (self.options.sim or self.options.benchmark):
             QTimer.singleShot(15_000, self, self.auto_trim_memory)
 
-    def run_io(self, action, done):
-        self.jobs.append((self.executor.submit(action), done))
+    def run_io(self, action, done, *, failure_result=NO_FAILURE_RESULT):
+        self.jobs.append((self.executor.submit(action), done, failure_result))
+        self.update_refresh_interval()
+
+    def update_refresh_interval(self):
+        clock = getattr(self, "clock", None)
+        if clock is None:
+            return
+        active = self.jobs or (self.isVisible() and not self.isMinimized())
+        interval = UI_REFRESH_MS if active else TRAY_REFRESH_MS
+        if clock.interval() != interval:
+            clock.setInterval(interval)
 
     def build(self):
         QApplication.instance().setProperty("qdeckMotion", self.cfg.get("ui", "animations", default=True))
@@ -440,17 +452,15 @@ class Window(QWidget):
         if index not in self.pages:
             self.pages[index] = self.builders[index]()
             self.stack.addWidget(self.pages[index])
-        page = self.pages[index]
-        with crossfade(self.stack):
-            self.stack.setCurrentWidget(page)
-            if getattr(self, "active_page", None) == HISTORY:
-                self.release_history_plot_data()
-            tab = self.nav.button(index)
-            tab.setChecked(True)
-            self.navigation.select(tab)
-            self.active_page = index
-            self.last_chart = None
-            self.refresh_view()
+        self.stack.setCurrentWidget(self.pages[index])
+        if getattr(self, "active_page", None) == HISTORY:
+            self.release_history_plot_data()
+        tab = self.nav.button(index)
+        tab.setChecked(True)
+        self.navigation.select(tab)
+        self.active_page = index
+        self.last_chart = None
+        self.refresh_view()
 
     def palette_colors(self):
         return self.theme_colors
@@ -698,9 +708,8 @@ class Window(QWidget):
     def select_mode(self, name):
         if name == self.mode():
             return
-        with crossfade(self.fan_scroll.viewport()):
-            self.cfg.set(name, "current_mode")
-            self.load_curves()
+        self.cfg.set(name, "current_mode")
+        self.load_curves()
 
     def load_curves(self):
         mode = self.mode()
@@ -740,12 +749,11 @@ class Window(QWidget):
         if self.mode() != "自定义模式":
             self.explain_preset_curve()
             return
-        with crossfade(self.fan_scroll.viewport()):
-            self.editor.setHidden(not self.editor.isHidden())
-            self.update_editor_arrow()
-            if not self.editor.isHidden():
-                self.editor.parentWidget().layout().activate()
-                self.fan_scroll.ensureWidgetVisible(self.editor)
+        self.editor.setHidden(not self.editor.isHidden())
+        self.update_editor_arrow()
+        if not self.editor.isHidden():
+            self.editor.parentWidget().layout().activate()
+            self.fan_scroll.ensureWidgetVisible(self.editor)
 
     def update_editor_arrow(self):
         pixmap = QPixmap(14, 14)
@@ -932,15 +940,25 @@ class Window(QWidget):
             return
         points = self.worker.curves()
         speeds = [qdeck_config.curve_speed(curve, sample[chip]) for curve, chip in zip(points, ("cpu", "gpu"))]
-        def completed(ok):
-            if ok:
+        def completed(result):
+            if result is qdeck_ec.FanApplyResult.APPLIED:
                 self.feedback.setText("曲线已应用")
                 if not self.isVisible():
                     self.show_toast("风扇曲线已应用。")
-            else:
+            elif result is qdeck_ec.FanApplyResult.FAILED:
                 self.curve_notice("应用曲线", "下发失败。请在「数据与诊断」里查看运行日志。")
+            else:
+                message = {
+                    qdeck_ec.FanApplyResult.UNCHANGED: "目标转速已下发，无需重复应用。",
+                    qdeck_ec.FanApplyResult.THROTTLED: "仍在风扇写入间隔内，请稍后再试。",
+                    qdeck_ec.FanApplyResult.READ_ONLY: "已切到只读监控，由固件调速。",
+                }[result]
+                self.feedback.setText(message)
+                if not self.isVisible():
+                    self.show_toast(message)
 
-        self.run_io(lambda: self.ec.apply(*speeds, force=True, source="manual"), completed)
+        self.run_io(lambda: self.ec.apply_result(*speeds, force=True, source="manual"), completed,
+                    failure_result=qdeck_ec.FanApplyResult.FAILED)
 
     def curve_notice(self, title, text, *, warning=True):
         if self.isVisible():
@@ -1001,10 +1019,9 @@ class Window(QWidget):
 
     def history_range(self, minutes):
         if minutes != self.cfg.get("ui", "chart_minutes", default=10):
-            with crossfade(self.pages[HISTORY].viewport()):
-                self.cfg.set(minutes, "ui", "chart_minutes")
-                self.last_chart = None
-                self.refresh_view()
+            self.cfg.set(minutes, "ui", "chart_minutes")
+            self.last_chart = None
+            self.refresh_view()
 
     def release_history_plot_data(self):
         self.history_plot.set_series([], self.history_plot.window)
@@ -1012,25 +1029,31 @@ class Window(QWidget):
         self.last_chart = None
 
     def charts(self, minutes):
-        samples, version = self.history.snapshot()
-        revision = (version, minutes, self.unit(), int(time.monotonic() // 30))
-        if self.last_chart == revision:
+        view = (minutes, self.unit(), int(time.monotonic() // 30))
+        previous = self.last_chart[0] if self.last_chart and self.last_chart[1:] == view else None
+        samples, version = self.history.snapshot(previous_version=previous)
+        if samples is None:
             return
-        self.last_chart = revision
+        self.last_chart = (version, *view)
         now = datetime.now()
         span = timedelta(minutes=minutes)
-        rows = [(1 - (now - record[0]) / span, record)
-                for record in samples if record[0] >= now - span]
-        cpu = [r[1] for _, r in rows if r[1] is not None]
-        gpu = [r[2] for _, r in rows if r[2] is not None]
-        temperatures = [("cpu", [(x, r[1]) for x, r in rows]),
-                        ("gpu", [(x, r[2]) for x, r in rows])]
-        self.history_plot.set_series(temperatures, minutes)
-        self.history_fans.set_series([("cpu", [(x, r[3]) for x, r in rows]),
-                                      ("gpu", [(x, r[4]) for x, r in rows])], minutes)
-        self.history_text.setText(f"{len(rows)} 条样本    "
-                                  f"CPU 峰值 {self.temp(max(cpu, default=None))}    "
-                                  f"GPU 峰值 {self.temp(max(gpu, default=None))}")
+        oldest = now - span
+        cpu_temp, gpu_temp, cpu_fan, gpu_fan = [], [], [], []
+        for sample in samples:
+            stamp = sample[0]
+            if stamp < oldest:
+                continue
+            x = 1 - (now - stamp) / span
+            cpu_temp.append((x, sample[1]))
+            gpu_temp.append((x, sample[2]))
+            cpu_fan.append((x, sample[3]))
+            gpu_fan.append((x, sample[4]))
+        self.history_plot.set_series([("cpu", cpu_temp), ("gpu", gpu_temp)], minutes)
+        self.history_fans.set_series([("cpu", cpu_fan), ("gpu", gpu_fan)], minutes)
+        cpu_peak = max((v for _, v in cpu_temp if v is not None), default=None)
+        gpu_peak = max((v for _, v in gpu_temp if v is not None), default=None)
+        self.history_text.setText(f"{len(cpu_temp)} 条样本    "
+                                  f"CPU 峰值 {self.temp(cpu_peak)}    GPU 峰值 {self.temp(gpu_peak)}")
 
     def refresh_view(self):
         if not self.isVisible() and getattr(self, "shown_once", False):
@@ -1222,19 +1245,29 @@ class Window(QWidget):
         self.refresh_ec_summary()
 
     def tick(self):
-        for future, done in self.jobs[:]:
+        for job in self.jobs[:]:
+            future, done, failure_result = job
             if not future.done():
                 continue
-            self.jobs.remove((future, done))
+            self.jobs.remove(job)
             try:
-                done(future.result())
+                result = future.result()
             except Exception:
                 qdeck_data.Log.exception("Qt 后台任务")
+                if failure_result is NO_FAILURE_RESULT:
+                    self.feedback.setText("操作失败，见运行日志")
+                    continue
+                result = failure_result
+            try:
+                done(result)
+            except Exception:
+                qdeck_data.Log.exception("Qt 后台任务完成回调")
                 self.feedback.setText("操作失败，见运行日志")
         if self.quitting:
             return
+        self.update_refresh_interval()
         self.update_ec_notice()
-        if self.isVisible():
+        if self.isVisible() and not self.isMinimized():
             self.shown_once = True
             self.update_status()
             self.refresh_view()
@@ -1342,14 +1375,22 @@ class Window(QWidget):
         self.hide()
         if self.active_page == HISTORY:
             self.release_history_plot_data()
-        if not self.tray_hint_shown:
-            self.tray_hint_shown = True
-            self.show_toast("QDeck 已收进托盘。点击托盘图标可打开。")
+        self.show_toast("QDeck 已收进托盘。点击托盘图标可打开。")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.update_refresh_interval()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.update_refresh_interval()
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange and self.isMinimized() and self.tray:
-            QTimer.singleShot(0, self, lambda: self.isMinimized() and self.minimize_to_tray())
+        if event.type() == QEvent.Type.WindowStateChange:
+            self.update_refresh_interval()
+            if self.isMinimized() and self.tray:
+                QTimer.singleShot(0, self, lambda: self.isMinimized() and self.minimize_to_tray())
 
     def reveal(self):
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
@@ -1398,7 +1439,7 @@ class Window(QWidget):
             return
         self.status.setText("正在交还风扇控制权…")
         self.ec.stop_writes()
-        self.run_io(self.worker.stop, self.finish_shutdown)
+        self.run_io(self.worker.stop, self.finish_shutdown, failure_result=False)
 
     def finish_shutdown(self, restored):
         if not restored and self.ec.restore_required:
@@ -1440,7 +1481,7 @@ class Window(QWidget):
                     return str(error)
                 return ""
 
-            self.run_io(move_data, self.finish_data_move)
+            self.run_io(move_data, self.finish_data_move, failure_result="复制数据失败，见运行日志。")
             return
         self.close_application()
 
@@ -1527,17 +1568,16 @@ class Window(QWidget):
             return
         tab = self.setting_nav.button(index)
         tab.setChecked(True)
-        with crossfade(self.setting_scroll.viewport()):
-            self.setting_title.setText(tab.text())
-            if previous is not None:
-                previous.hide()
-            if index not in self.setting_pages:
-                page = self.setting_builders[index]()
-                self.setting_content.addWidget(page)
-                self.setting_pages[index] = page
-            self.setting_panel = self.setting_pages[index]
-            self.setting_panel.show()
-            self.setting_scroll.verticalScrollBar().setValue(0)
+        self.setting_title.setText(tab.text())
+        if previous is not None:
+            previous.hide()
+        if index not in self.setting_pages:
+            page = self.setting_builders[index]()
+            self.setting_content.addWidget(page)
+            self.setting_pages[index] = page
+        self.setting_panel = self.setting_pages[index]
+        self.setting_panel.show()
+        self.setting_scroll.verticalScrollBar().setValue(0)
 
     def display_settings(self):
         from qdeck_screen_panel import display_settings
@@ -1780,8 +1820,7 @@ class Window(QWidget):
         brightness_value = label("", "muted")
 
         def select_zone(zone):
-            with crossfade(preview):
-                preview.select_zone(zone)
+            preview.select_zone(zone)
             hex_color.setText(preview.zone_colors[zone].name().upper())
             with QSignalBlocker(effect), QSignalBlocker(brightness):
                 effect.clear()
@@ -1855,7 +1894,7 @@ class Window(QWidget):
             if not ok:
                 self.curve_notice(caption, ec.last_error or "固件灯光命令未获得确认。")
 
-        self.run_io(lambda: ec.change_light_color(zone, rgb), completed)
+        self.run_io(lambda: ec.change_light_color(zone, rgb), completed, failure_result=False)
 
     def change_mode(self, dry):
         if not self.device_profile.has_fan_control:
@@ -1896,7 +1935,7 @@ class Window(QWidget):
                     qdeck_data.Log.exception("交还风扇控制权")
                     return False
 
-            self.run_io(restore, self.report_restore)
+            self.run_io(restore, self.report_restore, failure_result=False)
         self.update_status()
 
     def report_restore(self, ok):
@@ -1975,7 +2014,8 @@ class Window(QWidget):
             self.cpu_pl1_test.cancel()
         self.performance_pending = True
         self.run_io(lambda: self.switch_performance(key, source),
-                    lambda result: self.performance_finished(result, name, manual, source is not None))
+                    lambda result: self.performance_finished(result, name, manual, source is not None),
+                    failure_result=(False, "切换性能模式失败，见运行日志。"))
 
     def switch_performance(self, key, source):
         if key == self.current_performance():
@@ -2011,6 +2051,8 @@ class Window(QWidget):
             self.show_toast(f"已经在「{name}」了")
         elif message and manual:
             MessageDialog.warning(self, "性能模式", message)
+        elif message:
+            self.feedback.setText(message)
         elif ok:
             label = "固件功耗档位" if firmware else "电源方案"
             self.feedback.setText(f"{label}已切换到「{name}」")
@@ -2214,7 +2256,7 @@ class Window(QWidget):
                 state = "开启" if target else "关闭"
                 self.show_toast(error or f"摄像头已{state}", icon="camera")
 
-        self.run_io(change, complete)
+        self.run_io(change, complete, failure_result="切换摄像头失败，见运行日志")
 
     def toggle_keyblock(self):
         if self.options.sim or self.options.benchmark:
@@ -2366,7 +2408,8 @@ class Window(QWidget):
             self.official_disable.setEnabled(not self.options.dry_run and enabled is True)
             self.official_restore.setEnabled(not self.options.dry_run and enabled is False)
 
-        self.run_io(qdeck_windows.official_cc_startup_state, completed)
+        self.run_io(qdeck_windows.official_cc_startup_state, completed,
+                    failure_result=(None, "读取官方登录任务失败，见运行日志。"))
 
     def configure_official_startup(self, automatic):
         if self.options.dry_run or self.quitting:
@@ -2386,7 +2429,8 @@ class Window(QWidget):
             if not ok:
                 self.curve_notice("官方控制台自启", detail)
 
-        self.run_io(lambda: qdeck_windows.set_official_cc_startup(automatic), completed)
+        self.run_io(lambda: qdeck_windows.set_official_cc_startup(automatic), completed,
+                    failure_result=(False, "修改官方登录任务失败，见运行日志。"))
 
     def configure_startup(self, enabled):
         if not (self.options.sim or self.options.benchmark or self.quitting):
@@ -2419,7 +2463,8 @@ class Window(QWidget):
             if state == "error" and operation != "query":
                 self.curve_notice("QDeck 开机自启", detail)
 
-        self.run_io(lambda: qdeck_windows.qdeck_startup(str(program), command_args, operation), completed)
+        self.run_io(lambda: qdeck_windows.qdeck_startup(str(program), command_args, operation), completed,
+                    failure_result=("error", "访问 QDeck 登录任务失败，见运行日志。"))
 
     def data_settings(self):
         page = QWidget()

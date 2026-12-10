@@ -3,17 +3,18 @@
 from ctypes.wintypes import MSG
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QHeaderView, QHBoxLayout,
-    QPlainTextEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+    QPlainTextEdit, QPushButton, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import qdeck_diagnostics
 import qdeck_ec_trace
 import qdeck_hardware
 from qdeck_dialogs import PanelDialog
-from qdeck_widgets import Navigation, crossfade, label
+from qdeck_widgets import ComboBox, Navigation, label
 
 
 class AnchoredDialog(PanelDialog):
@@ -197,6 +198,9 @@ class DeviceDetails(AnchoredDialog):
 
 
 class ECDiagnostics(AnchoredDialog):
+    tab_titles = ("Windows 事件 · 24 小时", "QDeck 异常", "本次 EC 操作", "温控回放")
+    replay_tab = len(tab_titles) - 1
+
     def __init__(self, window):
         super().__init__(window, "EC 诊断", 690, 440)
         self.window_owner = window
@@ -210,7 +214,7 @@ class ECDiagnostics(AnchoredDialog):
 
         navigation = Navigation(subtle=True)
         self.tabs = QButtonGroup(navigation)
-        for index, title in enumerate(("Windows 事件 · 24 小时", "QDeck 异常", "本次 EC 操作")):
+        for index, title in enumerate(self.tab_titles):
             tab = QPushButton(title)
             tab.setCheckable(True)
             tab.setProperty("segment", True)
@@ -220,10 +224,14 @@ class ECDiagnostics(AnchoredDialog):
             tab.setChecked(index == 0)
         navigation.buttons.addStretch()
         layout.addWidget(navigation)
+        self.stack = QStackedWidget()
+        layout.addWidget(self.stack, 1)
         self.view = QPlainTextEdit()
         self.view.setReadOnly(True)
-        layout.addWidget(self.view, 1)
-        self.records = ("正在读取…",) * len(self.tabs.buttons())
+        self.stack.addWidget(self.view)
+        self.replay = self.build_replay()
+        self.stack.addWidget(self.replay)
+        self.records = ("正在读取…",) * self.replay_tab
         self.tabs.idToggled.connect(lambda _index, checked: self.show_records() if checked else None)
 
         actions = QHBoxLayout()
@@ -236,15 +244,51 @@ class ECDiagnostics(AnchoredDialog):
         actions.addWidget(export)
         layout.addLayout(actions)
 
+    def build_replay(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.replay_event = ComboBox()
+        self.replay_event.setAccessibleName("要回放的 Windows EC 事件")
+        self.replay_event.setPlaceholderText("暂无可选事件")
+        layout.addWidget(self.replay_event)
+        self.replay_summary = label("正在读取事件…", "muted")
+        self.replay_summary.setWordWrap(True)
+        layout.addWidget(self.replay_summary)
+        self.replay_samples = QTreeWidget()
+        self.replay_samples.setProperty("deviceTable", True)
+        self.replay_samples.setProperty("thermalReplay", True)
+        self.replay_samples.setRootIsDecorated(False)
+        self.replay_samples.setUniformRowHeights(True)
+        self.replay_samples.setAccessibleName("事件前后的采样")
+        self.replay_samples.setHeaderLabels(("距事件", "CPU 温度", "GPU 温度", "CPU 风扇", "GPU 风扇", "调度记录"))
+        self.replay_samples.header().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.replay_samples, 2)
+        self.replay_operations = QPlainTextEdit()
+        self.replay_operations.setReadOnly(True)
+        self.replay_operations.setAccessibleName("同期 QDeck EC 操作")
+        layout.addWidget(self.replay_operations, 1)
+        self.replay_event.currentIndexChanged.connect(self.show_replay)
+        return page
+
     def reload(self):
         if not self.reload_button.isEnabled() or self.window_owner.quitting:
             return
         self.reload_button.setEnabled(False)
-        self.records = ("正在读取…",) * len(self.tabs.buttons())
+        self.records = ("正在读取…",) * self.replay_tab
         self.show_records()
-        self.window_owner.run_io(self.read_records, self.set_records)
+        self.window_owner.run_io(self.read_records, self.set_records, failure_result=(
+            ("读取失败，见运行日志。",) * self.replay_tab, (),
+        ))
+
+    @staticmethod
+    def event_caption(stamp, record, number):
+        event_time = datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M:%S")
+        detail = "EC 响应超时" if number == 13 else "EC 返回未请求的数据"
+        return f"{event_time}  ·  ACPI {number}  ·  {detail}  ·  记录 {record}"
 
     def read_records(self):
+        records = ()
         if self.window_owner.options.sim or self.window_owner.options.benchmark:
             events = "模拟运行期间不读取 Windows 事件日志。"
         else:
@@ -252,11 +296,7 @@ class ECDiagnostics(AnchoredDialog):
             if records is None:
                 events = "Windows 事件日志读取失败。"
             else:
-                lines = []
-                for stamp, record, number in records:
-                    event_time = datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M:%S")
-                    detail = "EC 响应超时" if number == 13 else "EC 返回未请求的数据"
-                    lines.append(f"{event_time}  ·  ACPI {number}  ·  {detail}  ·  记录 {record}")
+                lines = [self.event_caption(*event) for event in records]
                 if len(records) == 80:
                     lines.append("此处显示最近 80 条，更多记录可通过诊断报告查看。")
                 events = "\n".join(lines) or "最近 24 小时没有 ACPI 13 或 15 事件。"
@@ -265,15 +305,68 @@ class ECDiagnostics(AnchoredDialog):
         except OSError as exc:
             errors = f"QDeck 日志读取失败。\n{exc}"
         operations = "\n".join(reversed(qdeck_ec_trace.ec_activity.tail(40))) or "本次运行暂无 EC 操作记录。"
-        return events, errors, operations
+        return (events, errors, operations), records or ()
 
-    def set_records(self, records):
-        self.records = records
+    def set_records(self, result):
+        self.records, events = result
+        selected = self.replay_event.currentData()
+        with QSignalBlocker(self.replay_event):
+            self.replay_event.clear()
+            for event in events:
+                self.replay_event.addItem(self.event_caption(*event), event)
+            if events:
+                index = self.replay_event.findData(selected) if selected is not None else -1
+                self.replay_event.setCurrentIndex(max(0, index))
         self.show_records()
         self.reload_button.setEnabled(True)
 
     def show_records(self):
-        records = self.records[self.tabs.checkedId()]
-        if self.view.toPlainText() != records:
-            with crossfade(self.view.viewport()):
-                self.view.setPlainText(records)
+        index = self.tabs.checkedId()
+        if index == self.replay_tab:
+            self.show_replay()
+            self.stack.setCurrentWidget(self.replay)
+            return
+        if self.view.toPlainText() != self.records[index]:
+            self.view.setPlainText(self.records[index])
+        self.stack.setCurrentWidget(self.view)
+
+    def show_replay(self):
+        event = self.replay_event.currentData()
+        self.replay_samples.clear()
+        if event is None:
+            self.replay_summary.setText(self.records[0])
+            self.replay_operations.clear()
+            return
+
+        samples, operations = qdeck_diagnostics.temperature_replay(self.window_owner.history, event[0])
+        span = qdeck_diagnostics.EC_REPLAY_SECONDS
+        summary = f"事件前后各 {span} 秒 · {len(samples)} 条样本" if samples else "本次运行没有保留该事件前后的采样。"
+        self.replay_summary.setText(summary)
+
+        def fan(rpm, percent):
+            if rpm is not None:
+                return f"{rpm:g} RPM"
+            return f"{percent:g}%" if percent is not None else "—"
+
+        temp = self.window_owner.temp
+        for offset, sample, control in samples:
+            _, cpu, gpu, cpu_pct, gpu_pct, cpu_rpm, gpu_rpm = sample
+            self.replay_samples.addTopLevelItem(QTreeWidgetItem((
+                f"{offset:+.1f} 秒", temp(cpu), temp(gpu), fan(cpu_rpm, cpu_pct), fan(gpu_rpm, gpu_pct), control or "—",
+            )))
+        if samples:
+            marker_index = next((i for i, (offset, _, _) in enumerate(samples) if offset >= 0), len(samples))
+            event_time = datetime.fromtimestamp(event[0]).strftime("%H:%M:%S")
+            marker = QTreeWidgetItem((f"事件发生 · {event_time} · ACPI {event[2]}",))
+            marker.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            font = self.replay_samples.font()
+            font.setBold(True)
+            marker.setFont(0, font)
+            palette = self.window_owner.palette_colors()
+            marker.setForeground(0, QColor(palette["accent"]))
+            marker.setBackground(0, QColor(palette["soft"]))
+            self.replay_samples.insertTopLevelItem(marker_index, marker)
+            marker.setFirstColumnSpanned(True)
+        self.replay_operations.setPlainText("同期 QDeck EC 操作\n" + (
+            "\n".join(operations) if operations else "没有保留同期操作记录。"
+        ))

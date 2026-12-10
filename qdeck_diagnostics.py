@@ -66,6 +66,20 @@ def acpi_ec_event_counts(minutes: int = 1440) -> dict:
     return {str(number): sum(event[2] == number for event in events) for number in (13, 15)}
 
 
+EC_REPLAY_SECONDS = 15
+
+
+def temperature_replay(history, timestamp):
+    """Match retained samples and QDeck operations to an ACPI event by timestamp."""
+    samples, extras, _ = history.snapshot_all()
+    rows = []
+    for sample, extra in zip(samples, extras):
+        offset = sample[0].timestamp() - timestamp
+        if abs(offset) <= EC_REPLAY_SECONDS:
+            rows.append((offset, sample, extra[7] if len(extra) > 7 else None))
+    return rows, ec_activity.near(timestamp, tolerance=EC_REPLAY_SECONDS)
+
+
 def acpi_wmi_sensor_buffer() -> dict:
     """读 ACPI-WMI 固件通道缓冲区（RW_GMWMI），解析温度/转速。
 

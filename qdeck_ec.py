@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 from collections import deque
+from enum import Enum, auto
 
 from qdeck_config import ConfigStore, curve_speed
 from qdeck_data import Log, app_data_dir, resource_dir, script_dir
@@ -20,6 +21,14 @@ from qdeck_hardware import (
 )
 from qdeck_probe_files import PROBE_ASSEMBLIES
 from qdeck_windows import OEM_CONTROL_CENTER_PROCESSES, _proc_paths, is_admin
+
+
+class FanApplyResult(Enum):
+    APPLIED = auto()
+    UNCHANGED = auto()
+    THROTTLED = auto()
+    READ_ONLY = auto()
+    FAILED = auto()
 
 
 class ECController:
@@ -341,21 +350,25 @@ class ECController:
 
         只会碰 REG_CPU / REG_GPU 两个寄存器，多一个都不写。
         """
+        return self.apply_result(cpu_pct, gpu_pct, force, source) is not FanApplyResult.FAILED
+
+    def apply_result(self, cpu_pct: float, gpu_pct: float, force: bool = False,
+                     source: str = "curve") -> FanApplyResult:
         with self._control_lock:
             if self._stop_writes.is_set():
-                return False
+                return FanApplyResult.FAILED
             return self._apply_locked(cpu_pct, gpu_pct, force, source)
 
     def _apply_locked(self, cpu_pct: float, gpu_pct: float, force: bool,
-                      source: str) -> bool:
+                      source: str) -> FanApplyResult:
         minimum = 30 if self.profile.uses_native_fan_control else 0
         cpu_pct = max(minimum, min(100, int(round(cpu_pct))))
         gpu_pct = max(minimum, min(100, int(round(gpu_pct))))
         if self.dry_run:
-            return True
+            return FanApplyResult.READ_ONLY
         if not self.can_control:
             self.last_error = self.probe_msg
-            return False
+            return FanApplyResult.FAILED
         def _need_step(desired, last, dead, prev_dir):
             if last is None:
                 return True
@@ -366,45 +379,50 @@ class ECController:
             thr = max(1, dead if same else dead * 3)
             return abs(d) >= thr
 
-        now = time.monotonic()
-        gap = max(4.0, float(self.cfg.get("control", "ec_write_min_gap_s", default=2.5) or 0))
-        last_write = getattr(self, "_last_write_at", None)
-        if last_write is not None and now - last_write < gap:
-            return True
         # 按各通道最后成功的值判定。相同目标无需额外访问固件。
         dead = int(self.cfg.get("control", "hysteresis_pct", default=3) or 3)
         _lc, _lg = self.last_written
+        if (cpu_pct, gpu_pct) == (_lc, _lg):
+            return FanApplyResult.UNCHANGED
         need_cpu = force or _need_step(cpu_pct, _lc, dead, getattr(self, "_dir_cpu", 0))
         need_gpu = force or _need_step(gpu_pct, _lg, dead, getattr(self, "_dir_gpu", 0))
         if not need_cpu and not need_gpu:
-            return True
+            return FanApplyResult.UNCHANGED
+        gap = max(4.0, float(self.cfg.get("control", "ec_write_min_gap_s", default=2.5) or 0))
+        last_write = getattr(self, "_last_write_at", None)
+        if last_write is not None and time.monotonic() - last_write < gap:
+            return FanApplyResult.THROTTLED
 
         if self.profile.uses_native_fan_control:
-            return self._apply_native(cpu_pct if need_cpu else _lc, gpu_pct if need_gpu else _lg, source)
+            applied = self._apply_native(cpu_pct if need_cpu else _lc, gpu_pct if need_gpu else _lg, source)
+            return FanApplyResult.APPLIED if applied else FanApplyResult.FAILED
 
         if _proc_paths(self.OEM_PROCESSES):
             message = "请先退出官方控制台再启用跟随曲线"
             if self.restore_required:
-                return self._fan_control_failure(source, message)
-            self.probe_msg = message
-            self.cfg.set(True, "control", "dry_run")
-            return False
+                self._fan_control_failure(source, message)
+            else:
+                self.probe_msg = message
+                self.cfg.set(True, "control", "dry_run")
+            return FanApplyResult.FAILED
         targets = ((need_cpu, self.REG_CPU, cpu_pct), (need_gpu, self.REG_GPU, gpu_pct))
         for needed, reg, speed in targets:
             if needed and not self._write_reg(reg, speed, source):
-                return self._fan_control_failure(source, self.last_error or "风扇命令写入失败")
+                self._fan_control_failure(source, self.last_error or "风扇命令写入失败")
+                return FanApplyResult.FAILED
             if needed and reg == self.REG_CPU and need_gpu:
                 time.sleep(0.15)
         for needed, reg, speed in targets:
             if needed and parse_ec_pct(self._read_reg_verified(reg, source="写入确认")) != speed:
-                return self._fan_control_failure(source, f"风扇寄存器 {reg} 写入值未确认")
+                self._fan_control_failure(source, f"风扇寄存器 {reg} 写入值未确认")
+                return FanApplyResult.FAILED
         self._last_write_at = time.monotonic()
         if need_cpu and _lc is not None and cpu_pct != _lc:
             self._dir_cpu = 1 if cpu_pct > _lc else -1
         if need_gpu and _lg is not None and gpu_pct != _lg:
             self._dir_gpu = 1 if gpu_pct > _lg else -1
         self.last_written = (cpu_pct if need_cpu else _lc, gpu_pct if need_gpu else _lg)
-        return True
+        return FanApplyResult.APPLIED
 
     def _apply_native(self, cpu_pct, gpu_pct, source):
         if _proc_paths(self.OEM_PROCESSES):
@@ -843,9 +861,10 @@ class History:
             self.extra.clear()
             self.version += 1
 
-    def snapshot(self):
+    def snapshot(self, *, previous_version=None):
         with self.lock:
-            return list(self.samples), self.version
+            samples = None if self.version == previous_version else list(self.samples)
+            return samples, self.version
 
     def snapshot_all(self):
         with self.lock:

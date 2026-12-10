@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
 
@@ -126,6 +125,7 @@ def stylesheet(c, family="", scale=1):
     QTreeWidget[deviceTable="true"] QHeaderView::section {{ background: {soft}; color: {text};
         border: 0; border-bottom: 1px solid {line}; padding: 8px 10px; font-weight: 600; }}
     QTreeWidget[deviceTable="true"]::item {{ padding: 7px 10px; }}
+    QTreeWidget[thermalReplay="true"]::item {{ padding: 4px 10px; }}
     QMenu {{ background: {card}; border: 1px solid {line}; padding: 4px; }}
     QMenu::item {{ padding: 6px 18px; }}
     QMenu::item:selected {{ background: {soft}; }}
@@ -207,47 +207,6 @@ def setting_row(parent, title, *controls, last=False):
 def motion_enabled():
     app = QApplication.instance()
     return app is not None and app.property("qdeckMotion") is not False
-
-
-@contextmanager
-def crossfade(widget):
-    image = widget.grab() if widget.isVisible() and motion_enabled() else None
-    yield
-    if image is not None and not image.isNull():
-        old = widget.findChild(TransitionLayer, options=Qt.FindChildOption.FindDirectChildrenOnly)
-        if old is not None:
-            old.setParent(None)
-            old.hide()
-            old.deleteLater()
-        TransitionLayer(widget, image)
-
-
-class TransitionLayer(QWidget):
-    def __init__(self, parent, image):
-        super().__init__(parent)
-        self.image = image
-        self.opacity = 1.0
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setGeometry(parent.rect())
-        self.raise_()
-        self.show()
-        self.animation = QVariantAnimation(self)
-        self.animation.setDuration(230)
-        self.animation.setStartValue(1.0)
-        self.animation.setEndValue(0.0)
-        self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
-        self.animation.valueChanged.connect(self.set_opacity)
-        self.animation.finished.connect(self.deleteLater)
-        self.animation.start()
-
-    def set_opacity(self, opacity):
-        self.opacity = opacity
-        self.update()
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setOpacity(self.opacity)
-            painter.drawPixmap(0, 0, self.image)
 
 
 def fade_window(widget, opacity, duration=175, finished=None):

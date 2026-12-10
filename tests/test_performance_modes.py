@@ -1,4 +1,5 @@
 import unittest
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -6,6 +7,26 @@ from qdeck_520 import Window
 
 
 class PerformanceModeTests(unittest.TestCase):
+    def test_background_exception_runs_performance_cleanup(self):
+        future = Future()
+        future.set_exception(OSError("power scheme query failed"))
+        window = SimpleNamespace(
+            jobs=[], executor=Mock(), performance_pending=True, quitting=True,
+            show_performance=Mock(), current_performance=Mock(return_value="PowerSaving"),
+            update_refresh_interval=Mock(),
+        )
+        window.executor.submit.return_value = future
+
+        def complete(result):
+            Window.performance_finished(window, result, "游戏", True, True)
+
+        Window.run_io(window, Mock(), complete, failure_result=(False, "切换失败"))
+        with patch("qdeck_520.qdeck_data.Log.exception"), patch("qdeck_520.MessageDialog.warning") as warning:
+            Window.tick(window)
+        self.assertFalse(window.performance_pending)
+        self.assertFalse(window.jobs)
+        warning.assert_called_once_with(window, "性能模式", "切换失败")
+
     def test_reselecting_current_mode_only_shows_a_manual_notice(self):
         for manual in (True, False):
             with self.subTest(manual=manual):
