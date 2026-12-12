@@ -6,7 +6,7 @@ from datetime import datetime
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QHeaderView, QHBoxLayout,
+    QAbstractItemView, QApplication, QButtonGroup, QGridLayout, QHeaderView, QHBoxLayout,
     QPlainTextEdit, QPushButton, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -14,7 +14,10 @@ import qdeck_diagnostics
 import qdeck_ec_trace
 import qdeck_hardware
 from qdeck_dialogs import PanelDialog
-from qdeck_widgets import ComboBox, Navigation, label
+from qdeck_widgets import GAP, GRID, SECTION_GAP, ComboBox, Navigation, data_font, label
+
+
+NUMERIC_ALIGNMENT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
 
 
 class AnchoredDialog(PanelDialog):
@@ -77,18 +80,19 @@ class DeviceDetails(AnchoredDialog):
         self.manufacturer = qdeck_hardware.system_identity()[0]
         layout = self.body
         hardware, info = window.overview_card("系统与固件", "model")
-        fields = QHBoxLayout()
+        fields = QGridLayout()
+        fields.setHorizontalSpacing(SECTION_GAP)
+        fields.setVerticalSpacing(GRID)
         self.firmware = {}
-        for key, title, value in (("model", "机型", window.model),
-                                  ("board", "主板型号", window.device_profile.board or "—"),
-                                  ("version", "BIOS 版本", "—"), ("ec", "EC 版本", "—")):
-            field = QVBoxLayout()
-            field.setSpacing(4)
-            field.addWidget(label(title, "muted"))
-            self.firmware[key] = label(value, "section")
+        for column, (key, title, value) in enumerate((
+            ("model", "机型", window.model), ("board", "主板型号", window.device_profile.board or "—"),
+            ("version", "BIOS 版本", "—"), ("ec", "EC 版本", "—"),
+        )):
+            fields.setColumnStretch(column, 1)
+            fields.addWidget(label(title, "muted"), 0, column)
+            self.firmware[key] = label(value, "section", numeric=True)
             self.firmware[key].setWordWrap(True)
-            field.addWidget(self.firmware[key])
-            fields.addLayout(field, 1)
+            fields.addWidget(self.firmware[key], 1, column)
         info.addLayout(fields)
         self.profile = label(f"{window.device_profile.name} · {window.device_profile.status}", "muted")
         self.profile.setWordWrap(True)
@@ -119,7 +123,7 @@ class DeviceDetails(AnchoredDialog):
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         for column in (2, 3):
-            self.disks.headerItem().setTextAlignment(column, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.disks.headerItem().setTextAlignment(column, NUMERIC_ALIGNMENT)
         box.addWidget(self.disks)
         self.disk_status = label("正在读取磁盘…", "muted")
         box.addWidget(self.disk_status)
@@ -127,6 +131,7 @@ class DeviceDetails(AnchoredDialog):
         layout.addWidget(storage, 1)
 
         actions = QHBoxLayout()
+        actions.setSpacing(GAP)
         actions.addStretch()
         export = QPushButton("导出适配包…")
         export.clicked.connect(window.export_adaptation)
@@ -152,6 +157,8 @@ class DeviceDetails(AnchoredDialog):
             sku, protocol = qdeck_hardware.firmware_identity_text(native)
             fields.extend((f"固件 SKU {sku or '—'}", f"协议 {protocol or '—'}"))
             fields.append("固件监控" if native.native_verified else "系统监控")
+            if qdeck_hardware.demo_display_flow(native):
+                fields.append("匹配 Demo 新款显卡流程")
         self.identity.setText(" · ".join(fields))
         self.identity.setVisible(bool(fields))
         if self.isVisible():
@@ -162,6 +169,7 @@ class DeviceDetails(AnchoredDialog):
         for key in ("version", "ec"):
             self.firmware[key].setText(firmware.get(key) or "—")
         self.disks.clear()
+        numbers = data_font(self.disks.font())
         for disk in self.disk_info:
             name, kind = disk.get("label"), qdeck_hardware.disk_kind(disk)
             volume = f"{name} · {kind}" if name else kind
@@ -171,7 +179,8 @@ class DeviceDetails(AnchoredDialog):
             item = QTreeWidgetItem((disk["root"].rstrip("\\"), volume, free_text, size_text))
             item.setToolTip(1, volume)
             for column in (2, 3):
-                item.setTextAlignment(column, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                item.setFont(column, numbers)
+                item.setTextAlignment(column, NUMERIC_ALIGNMENT)
             self.disks.addTopLevelItem(item)
         self.disk_status.setText("未检测到磁盘" if not self.disk_info else "")
         self.disk_status.setVisible(not self.disk_info)
@@ -235,6 +244,7 @@ class ECDiagnostics(AnchoredDialog):
         self.tabs.idToggled.connect(lambda _index, checked: self.show_records() if checked else None)
 
         actions = QHBoxLayout()
+        actions.setSpacing(GAP)
         self.reload_button = QPushButton("刷新")
         self.reload_button.clicked.connect(self.reload)
         export = QPushButton("导出诊断报告…")
@@ -248,6 +258,7 @@ class ECDiagnostics(AnchoredDialog):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(GAP)
         self.replay_event = ComboBox()
         self.replay_event.setAccessibleName("要回放的 Windows EC 事件")
         self.replay_event.setPlaceholderText("暂无可选事件")
@@ -262,6 +273,9 @@ class ECDiagnostics(AnchoredDialog):
         self.replay_samples.setUniformRowHeights(True)
         self.replay_samples.setAccessibleName("事件前后的采样")
         self.replay_samples.setHeaderLabels(("距事件", "CPU 温度", "GPU 温度", "CPU 风扇", "GPU 风扇", "调度记录"))
+        for column in range(5):
+            self.replay_samples.headerItem().setTextAlignment(column, NUMERIC_ALIGNMENT)
+        self.replay_samples.headerItem().setTextAlignment(5, Qt.AlignmentFlag.AlignCenter)
         self.replay_samples.header().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.replay_samples, 2)
         self.replay_operations = QPlainTextEdit()
@@ -349,11 +363,17 @@ class ECDiagnostics(AnchoredDialog):
             return f"{percent:g}%" if percent is not None else "—"
 
         temp = self.window_owner.temp
+        numbers = data_font(self.replay_samples.font())
         for offset, sample, control in samples:
             _, cpu, gpu, cpu_pct, gpu_pct, cpu_rpm, gpu_rpm = sample
-            self.replay_samples.addTopLevelItem(QTreeWidgetItem((
+            item = QTreeWidgetItem((
                 f"{offset:+.1f} 秒", temp(cpu), temp(gpu), fan(cpu_rpm, cpu_pct), fan(gpu_rpm, gpu_pct), control or "—",
-            )))
+            ))
+            for column in range(5):
+                item.setFont(column, numbers)
+                item.setTextAlignment(column, NUMERIC_ALIGNMENT)
+            item.setTextAlignment(5, Qt.AlignmentFlag.AlignCenter)
+            self.replay_samples.addTopLevelItem(item)
         if samples:
             marker_index = next((i for i, (offset, _, _) in enumerate(samples) if offset >= 0), len(samples))
             event_time = datetime.fromtimestamp(event[0]).strftime("%H:%M:%S")

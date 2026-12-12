@@ -1,10 +1,10 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import qdeck_diagnostics
-from qdeck_hardware import match_device_profile
+from qdeck_hardware import DeviceProfile, GmWmiSensors, demo_display_flow, match_device_profile
 
 
 class AdaptationTests(unittest.TestCase):
@@ -22,9 +22,46 @@ class AdaptationTests(unittest.TestCase):
                 family, reason = profile.chassis_match(model, manufacturer=vendor)
                 self.assertEqual(family, expected)
                 self.assertTrue(reason)
-                self.assertFalse(profile.firmware_reads)
+                expected_reads = {GmWmiSensors.CODE_SUPPORT} if expected.startswith("广达 NL5") or board == "NLZD" else set()
+                self.assertEqual(profile.firmware_reads, expected_reads)
                 self.assertFalse(profile.firmware_writes)
                 self.assertFalse(profile.has_fan_control)
+
+    def test_board_family_can_probe_a_new_retail_name(self):
+        profile = match_device_profile("Example OEM", "New model", "NL5", "X01", "1.00")
+        self.assertTrue(profile.identity_only)
+        self.assertEqual(profile.chassis_match("New model")[0], "广达 NL5")
+        self.assertFalse(profile.has_fan_control)
+        self.assertFalse(profile.firmware_writes)
+
+    def test_identity_only_candidate_never_reads_temperature(self):
+        profile = match_device_profile("HASEE", "T10 Pro", "TYPE2PROJECTNAME", "V1", "1.00")
+        gm = object.__new__(GmWmiSensors)
+        gm.profile, gm.available = profile, True
+        frame = bytearray(32)
+        frame[:2] = (0x0200).to_bytes(2, "little")
+        frame[4] = 0x35
+        gm._native_frame, gm.read_all = Mock(return_value=frame), Mock()
+        gm.verify_native()
+        gm._native_frame.assert_called_once_with(GmWmiSensors.CODE_SUPPORT, 8)
+        gm.read_all.assert_not_called()
+        self.assertFalse(gm.native_verified)
+        self.assertTrue(demo_display_flow(gm))
+        self.assertEqual(profile.chassis_match("T10 Pro", gm, manufacturer="HASEE")[0], "广达 NL5")
+        gm.native_sku = 0x30
+        self.assertFalse(demo_display_flow(gm))
+        self.assertEqual(profile.chassis_match("T10 Pro", gm, manufacturer="HASEE")[0], "")
+
+    def test_display_firmware_commands_are_blocked_even_if_listed(self):
+        gm = object.__new__(GmWmiSensors)
+        gm.available = True
+        gm.profile = DeviceProfile("test", "NLXB", firmware_reads=frozenset({0x0202, 0x0203}),
+                                   firmware_writes=frozenset({0x0202, 0x0203}))
+        with patch("qdeck_hardware.sampler") as reader:
+            for code in (0x0202, 0x0203):
+                self.assertIsNone(gm._smi(code))
+                self.assertIsNone(gm._smi(code, write=True))
+            reader.assert_not_called()
 
     def test_nlx_sku_checks(self):
         s8 = match_device_profile("HASEE", "QNLXS", "TYPE2PROJECTNAME", "SP122", "5.27")

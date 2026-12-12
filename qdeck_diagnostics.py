@@ -12,7 +12,8 @@ from ctypes import wintypes
 from qdeck_data import APP_NAME, Log, log_path
 from qdeck_ec_trace import ec_activity
 from qdeck_hardware import (
-    GmWmiSensors, device_profile, diagnostic_hardware, firmware_identity_text, smbios_bios_ec, system_identity,
+    GmWmiSensors, demo_display_flow, device_profile, diagnostic_hardware, firmware_identity_text,
+    smbios_bios_ec, system_identity,
 )
 from qdeck_windows import is_admin
 
@@ -147,6 +148,8 @@ def build_adaptation_report(app, *, version) -> dict:
         check = "模拟运行"
     elif not profile.firmware_reads and not profile.has_fan_control:
         check = "档案只开放系统监控"
+    elif profile.identity_only:
+        check = "已取得固件身份，仅使用 Windows 监控" if sku is not None else "未取得固件身份回帧"
     elif (profile.register_firmware_identity is not None and sku is not None and protocol is not None
           and (sku, protocol) != profile.register_firmware_identity):
         check = "固件身份与风扇寄存器档案不符"
@@ -168,6 +171,7 @@ def build_adaptation_report(app, *, version) -> dict:
                    "cpu": cpu, "graphics": graphics},
         "chassis": {"family": family or None, "reason": reason},
         "firmware": {"sku": sku_text, "protocol": protocol_text,
+                     "demo_new_display_flow": demo_display_flow(native),
                      "native_verified": bool(getattr(native, "native_verified", False))},
         "control": {"profile": profile.name, "status": profile.status, "check": check,
                     "fan_backend": ("RW_GMWMI" if profile.uses_native_fan_control
@@ -345,7 +349,7 @@ class _MemoryCountersEx2(PROCESS_MEMORY_COUNTERS_EX):
     _fields_ = [("PrivateWorkingSetSize", ctypes.c_size_t), ("SharedCommitUsage", ctypes.c_ulonglong)]
 
 
-def _process_memory_info(counter_type):
+def _process_memory_info(counter_type, handle=None):
     read = ctypes.windll.psapi.GetProcessMemoryInfo
     read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD]
     read.restype = wintypes.BOOL
@@ -353,13 +357,31 @@ def _process_memory_info(counter_type):
     get_process.restype = ctypes.c_void_p
     counters = counter_type()
     counters.cb = ctypes.sizeof(counters)
-    if not read(get_process(), ctypes.byref(counters), counters.cb):
+    if not read(get_process() if handle is None else handle, ctypes.byref(counters), counters.cb):
         raise OSError("GetProcessMemoryInfo failed")
     return counters
 
 
+def _combined_memory(counter_type):
+    from qdeck_sampling import sampling_process
+    total = _process_memory_info(counter_type)
+    child = sampling_process()
+    if child is not None:
+        try:
+            worker = _process_memory_info(counter_type, int(child._handle))
+        except OSError:
+            if child.poll() is None:
+                raise
+        else:
+            total.WorkingSetSize += worker.WorkingSetSize
+            total.PrivateUsage += worker.PrivateUsage
+            if counter_type is _MemoryCountersEx2:
+                total.PrivateWorkingSetSize += worker.PrivateWorkingSetSize
+    return total
+
+
 def process_memory_counts():
-    counters = _process_memory_info(_MemoryCountersEx2)
+    counters = _combined_memory(_MemoryCountersEx2)
     return {"working_set": counters.WorkingSetSize,
             "private_working_set": counters.PrivateWorkingSetSize,
             "private_commit": counters.PrivateUsage}
@@ -368,7 +390,7 @@ def process_memory_counts():
 def process_memory_mb() -> tuple:
     """返回 (工作集 MiB, 私有提交 MiB)。"""
     try:
-        c = _process_memory_info(PROCESS_MEMORY_COUNTERS_EX)
+        c = _combined_memory(PROCESS_MEMORY_COUNTERS_EX)
         return c.WorkingSetSize / 1048576.0, c.PrivateUsage / 1048576.0
     except Exception:
         return 0.0, 0.0

@@ -8,7 +8,7 @@ from qdeck_ec import ControlWorker, ECController, FanApplyResult
 class ControlWorkerTests(unittest.TestCase):
     def test_sensor_initialization_failure_stops_monitoring(self):
         controller = Mock()
-        worker = ControlWorker(Mock(), controller, Mock(), use_sim=True)
+        worker = ControlWorker(Mock(), controller, Mock(), use_sim=False)
         with (patch("qdeck_ec.build_sensors", side_effect=RuntimeError("sensor startup failed")),
               patch("qdeck_ec.Log.exception") as log):
             worker.start()
@@ -17,6 +17,16 @@ class ControlWorkerTests(unittest.TestCase):
         self.assertFalse(worker.running)
         controller.firmware_sample_failed.assert_called_once_with()
         log.assert_called_once()
+
+    def test_simulated_failure_and_shutdown_never_restore_hardware(self):
+        controller = Mock()
+        worker = ControlWorker(Mock(), controller, Mock(), use_sim=True)
+        with patch("qdeck_ec.build_sensors", side_effect=RuntimeError), patch("qdeck_ec.Log.exception"):
+            worker.start()
+            worker.thread.join(timeout=2)
+            self.assertTrue(worker.stop())
+        controller.firmware_sample_failed.assert_not_called()
+        controller.restore_auto.assert_not_called()
 
 
 class FanApplyTests(unittest.TestCase):

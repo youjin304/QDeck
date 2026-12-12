@@ -16,9 +16,9 @@ from qdeck_data import Log, app_data_dir, resource_dir, script_dir
 from qdeck_diagnostics import recent_acpi_events
 from qdeck_ec_trace import ec_activity
 from qdeck_hardware import (
-    GmWmiSensors, SensorsProxy, acpi_thermal_zone_c, battery_csv_pair, build_sensors,
-    cpu_mhz, cpu_power_w, device_profile, fan_pct, gpu_nvml, mem_status, ssd_temp_c,
+    GmWmiSensors, build_sensors, device_profile, fan_pct,
 )
+from qdeck_sampling import close_sampler, sampler
 from qdeck_probe_files import PROBE_ASSEMBLIES
 from qdeck_windows import OEM_CONTROL_CENTER_PROCESSES, _proc_paths, is_admin
 
@@ -85,9 +85,9 @@ class ECController:
         elif self.profile.uses_native_wmi:
             self.native = GmWmiSensors(self.profile, io_lock=self._io_lock)
             self.probe_ok, self.probe_msg = self.native.verify_native()
-            if self.profile.register_firmware_identity:
+            if self.profile.fan_register_control:
                 identity = self.native.native_sku, self.native.native_protocol
-                if self.probe_ok and identity == self.profile.register_firmware_identity:
+                if self.probe_ok and self.profile.register_firmware_identity in (None, identity):
                     self._resolve_probe()
                     self.probe_ok, self.probe_msg = self._selftest_read()
                 elif self.probe_ok:
@@ -567,12 +567,16 @@ def ec_timing_text(cfg):
 
 
 class ControlWorker:
-    def __init__(self, cfg: ConfigStore, ec: ECController, history: "History", use_sim: bool):
+    def __init__(self, cfg: ConfigStore, ec: ECController, history: "History", use_sim: bool, *, on_sample=None):
         self.cfg = cfg
         self.ec = ec
         self.history = history
         self.use_sim = use_sim
+        self.on_sample = on_sample
+        self.history_only = False
         self.sensors = None
+        self._sampler = None
+        self._misses = 0
         self._stop_requested = threading.Event()
         self._stop_requested.set()
         self.thread: threading.Thread | None = None
@@ -599,28 +603,35 @@ class ControlWorker:
             self._stop_requested.set()
             self.status = "采样线程发生错误，见运行日志"
             Log.exception("硬件监控线程")
-            self.ec.firmware_sample_failed()
+            if not self.use_sim:
+                self.ec.firmware_sample_failed()
+        finally:
+            self._sampler = None
+            if self.sensors is not None:
+                try:
+                    self.sensors.close()
+                except Exception:
+                    Log.exception("关闭传感器")
 
     def stop(self, restore: bool = True) -> bool:
         """停止采集线程；restore=True 时把风扇交回 EC，返回是否确认成功。"""
         self._stop_requested.set()
+        restore = restore and not self.use_sim
         if restore:
             self.ec.stop_writes()
-        t = self.thread
-        if t:
-            t.join(timeout=3.0)
-        if self.sensors and not (t and t.is_alive()):
-            try:
-                self.sensors.close()
-            except Exception:
-                pass
-        if not restore:
-            return True
+        sampler = self._sampler
+        if sampler is not None:
+            sampler.tick.set()
+        if self.thread:
+            self.thread.join(timeout=3.0)
         try:
-            return bool(self.ec.restore_auto())
+            return not restore or bool(self.ec.restore_auto())
         except Exception:
             Log.exception("worker.restore")
             return False
+        finally:
+            if not self.thread or not self.thread.is_alive():
+                close_sampler()
 
     def curves(self):
         mode = self.cfg.get("current_mode", default="办公模式")
@@ -638,162 +649,98 @@ class ControlWorker:
         self.status = "正在加载传感器…"
         self.sensors = build_sensors(self.use_sim, native=self.ec.native)
         self.status = self.sensors.name if self.sensors.available else "传感器不可用"
-        guarded = self.ec.native is not None or self.ec.profile.fan_register_control
-        misses = 0
+        self._guarded = self.ec.native is not None or self.ec.profile.fan_register_control
+        minimum = self.ec.profile.default_poll_ms if self._guarded else 500
+        host = self._sampler = sampler(None if self.use_sim else self.ec.profile)
         while self.running:
-            interval = max(self.ec.profile.default_poll_ms / 1000.0 if guarded else 0.5,
-                           self.cfg.get("control", "poll_ms", default=5000) / 1000.0)
-            try:
-                if isinstance(self.sensors, SensorsProxy):
-                    (cpu, gpu), (fan_rpm1, fan_rpm2, fan_rpm3) = self.sensors.read_sample()
-                else:
-                    cpu, gpu = self.sensors.read()
-                    fan_rpm1 = fan_rpm2 = fan_rpm3 = None
-                cpu_fan = gpu_fan = None
-                temps_ready = cpu is not None and gpu is not None
-                control_temps_ready = temps_ready and (not self.ec.native or
-                                                       self.sensors.firmware_temperatures_ready)
-                if temps_ready:
-                    misses = 0
-                    cc, gc = self.curves()
-                    cpu_fan = curve_speed(cc, cpu)
-                    gpu_fan = curve_speed(gc, gpu)
-                    if control_temps_ready and self.running and self.cfg.get("control", "auto_apply", default=True):
-                        self.ec.apply(cpu_fan or 0, gpu_fan or 0, source="auto")
-                else:
-                    misses += 1
-                    if misses in (10, 60):
-                        Log.write(f"[worker] 温度读取失败 {misses} 次 (cpu={cpu}, gpu={gpu})")
-                if guarded and not control_temps_ready:
-                    self.ec.firmware_sample_failed()
+            host.tick.clear()
+            frame = self.sensors.read_frame()
+            if not self.running:
+                break
+            self._control(frame)
+            if not self.running:
+                break
+            host.metrics(frame, history_only=self.history_only)
+            if not self.running:
+                break
+            interval = max(minimum, self._publish(frame))
+            if self.on_sample is not None and self.running:
+                self.on_sample()
+            host.request(f"schedule {interval}")
+            if self.running and not host.tick.wait(interval / 1000 + 3):
+                raise TimeoutError("Sampling timer did not respond")
+            if self.running and host.process.poll() is not None:
+                raise BrokenPipeError("Sampling process exited")
 
-                # 跟随曲线使用最近成功写入的值。仅在只读监控显式开启时轮询寄存器。
-                dry_run = self.ec.dry_run
-                read_ec = (temps_ready and dry_run and self.ec.profile.fan_register_control
-                           and self.ec.can_control
-                           and self.cfg.get("control", "read_ec_in_readonly", default=False))
-                if read_ec:
-                    # 同一次读回用于识别自动档和控制百分比。
-                    raw_cpu = self.ec._read_reg_verified(self.ec.REG_CPU)
-                    ec_cpu = parse_ec_pct(raw_cpu)
-                    ec_auto = ec_is_auto(raw_cpu)
-                    ec_gpu = self._read_ec_fan(self.ec.REG_GPU)
-                else:
-                    ec_cpu = ec_gpu = None
-                    ec_auto = False
-                if dry_run:
-                    # 只读监控：显示真实值（自动档时明确写"自动"）
-                    disp_cpu, disp_gpu = ec_cpu, ec_gpu
-                else:
-                    # 跟随曲线：曲线目标与最后成功写入的值分开记录。
-                    disp_cpu, disp_gpu = self.ec.last_written
+    def _control(self, frame):
+        cpu, gpu = frame.Cpu, frame.Gpu
+        ready = cpu is not None and gpu is not None
+        control_ready = ready and (not self.ec.native or frame.FirmwareReady)
+        cpu_target = gpu_target = None
+        if ready:
+            self._misses = 0
+            cpu_curve, gpu_curve = self.curves()
+            cpu_target = curve_speed(cpu_curve, cpu)
+            gpu_target = curve_speed(gpu_curve, gpu)
+            if (control_ready and self.running and not self.use_sim
+                    and self.cfg.get("control", "auto_apply", default=True)):
+                self.ec.apply(cpu_target or 0, gpu_target or 0, source="auto")
+        else:
+            self._misses += 1
+            if self._misses in (10, 60):
+                Log.write(f"[worker] 温度读取失败 {self._misses} 次 (cpu={cpu}, gpu={gpu})")
+        if self._guarded and not control_ready and not self.use_sim:
+            self.ec.firmware_sample_failed()
 
-                # ★ GPU 频率 / 功耗 / 占用 ★
-                # 走 NVML（NVIDIA 驱动自带，ctypes 直调）—— 不加载 .NET。
-                # 它的定位是"锦上添花"：任何一步读不到都给 None，
-                # 界面上显示成「—」。**绝不允许它影响温度那条链** ——
-                # 温度读不到会瞎控风扇，那才是要命的事。
-                # 显存占用也走这条：一次 nvmlDeviceGetMemoryInfo 就够，几微秒。
-                gpu_core = gpu_mem = gpu_pw = None
-                gpu_util = gpu_mem_util = None
-                gpu_vram_used = gpu_vram_total = None
-                try:
-                    _nv = gpu_nvml()
-                    if _nv is not None:
-                        gpu_core, gpu_mem = _nv.clocks()
-                        gpu_pw = _nv.power_usage()
-                        gpu_util, gpu_mem_util = _nv.utilization()
-                        gpu_vram_used, gpu_vram_total = _nv.memory()
-                except Exception:
-                    Log.exception("worker/nvml")
+        dry_run = self.ec.dry_run
+        read_ec = (not self.use_sim and ready and dry_run and self.ec.profile.fan_register_control
+                   and self.ec.can_control and self.cfg.get("control", "read_ec_in_readonly", default=False))
+        ec_cpu = ec_gpu = None
+        ec_auto = False
+        if read_ec:
+            raw_cpu = self.ec._read_reg_verified(self.ec.REG_CPU)
+            ec_cpu, ec_auto = parse_ec_pct(raw_cpu), ec_is_auto(raw_cpu)
+            ec_gpu = self._read_ec_fan(self.ec.REG_GPU)
+        disp_cpu, disp_gpu = (ec_cpu, ec_gpu) if dry_run else self.ec.last_written
+        self._current = {
+            "cpu": cpu, "gpu": gpu, "ok": ready, "time": _dt.datetime.now(),
+            "cpu_fan": disp_cpu, "gpu_fan": disp_gpu,
+            "curve_cpu": cpu_target, "curve_gpu": gpu_target,
+            "ec_cpu": ec_cpu, "ec_gpu": ec_gpu, "ec_auto": ec_auto, "ec_read": read_ec,
+            "fan_rpm1": frame.CpuFan, "fan_rpm2": frame.GpuFan, "fan_rpm3": frame.SystemFan,
+        }
 
-                # ★ CPU 频率 ★
-                # 一次调用拿到所有逻辑核的 P-state，取最大值。
-                # 同样只读、同样失败给 None —— 一样不许影响温度那条链。
-                cpu_now = cpu_max = None
-                try:
-                    cpu_now, cpu_max = cpu_mhz()
-                except Exception:
-                    Log.exception("worker/cpu_mhz")
-
-                # ★ CPU 功耗 ★
-                # PDH 的 RAPL（\Energy Meter(RAPL_Package0_PKG)\Power）——
-                # 和上面频率同一条通道，不加载 .NET、不加内存。
-                cpu_pw = None
-                try:
-                    cpu_pw = cpu_power_w()
-                except Exception:
-                    Log.exception("worker/cpu_power")
-
-                # 频率/功耗作为**附加列**进历史（只喂 CSV，不进图）。
-                # 顺序：CPU频率、CPU功耗、GPU核心、GPU显存、GPU功耗、
-                #       电池%、是否插电、调度、
-                #       硬盘/主板/蓝桥/机身温度、内存已用/总量/占用%
-                _tex = {}
-                try:
-                    _sn = getattr(self, "sensors", None)
-                    if _sn is not None:
-                        _tex = getattr(_sn, "extra", {}) or {}
-                except Exception:
-                    _tex = {}
-                _mu = _mt = _mp = None
-                try:
-                    _ms = mem_status() or {}
-                    _mu = _ms.get("phys_used")
-                    _mt = _ms.get("phys_total")
-                    _mp = _ms.get("phys_pct")
-                    if _mu is not None:
-                        _mu = float(_mu) / (1024.0 ** 3)
-                    if _mt is not None:
-                        _mt = float(_mt) / (1024.0 ** 3)
-                except Exception:
-                    pass
-                history_cpu = disp_cpu if self.ec.native else fan_pct(disp_cpu, fan_rpm1, 0)
-                history_gpu = disp_gpu if self.ec.native else fan_pct(disp_gpu, fan_rpm2, 1)
-                if cpu is not None or gpu is not None or any(rpm is not None for rpm in (fan_rpm1, fan_rpm2, fan_rpm3)):
-                    self.history.add(cpu, gpu, history_cpu, history_gpu,
-                                     fan_rpm1, fan_rpm2,
-                                     ((cpu_now, cpu_pw, gpu_core, gpu_mem, gpu_pw)
-                                      + battery_csv_pair()
-                                      + ("本机" if self.ec.dry_run else "软件",)
-                                      + (_tex.get("ssd") or ssd_temp_c(),
-                                         _tex.get("mb"),
-                                         _tex.get("sb"),
-                                         None if self.use_sim else acpi_thermal_zone_c())
-                                      + (_mu, _mt, _mp)))
-                with self.lock:
-                    self.latest = {"cpu": cpu, "gpu": gpu,
-                                   "cpu_fan": disp_cpu, "gpu_fan": disp_gpu,
-                                   "curve_cpu": cpu_fan, "curve_gpu": gpu_fan,
-                                   "ec_cpu": ec_cpu, "ec_gpu": ec_gpu,
-                                   "ec_auto": ec_auto, "ec_read": read_ec,
-                                   "fan_rpm1": fan_rpm1,
-                                   "fan_rpm2": fan_rpm2,
-                                   "fan_rpm3": fan_rpm3,
-                                   "cpu_mhz": cpu_now,
-                                   "cpu_max_mhz": cpu_max,
-                                   "cpu_power": cpu_pw,
-                                   "gpu_core_mhz": gpu_core,
-                                   "gpu_mem_mhz": gpu_mem,
-                                   "gpu_power": gpu_pw,
-                                   "gpu_util": gpu_util,
-                                   "gpu_mem_util": gpu_mem_util,
-                                   "gpu_mem_used": gpu_vram_used,
-                                   "gpu_mem_total": gpu_vram_total,
-                                   "time": _dt.datetime.now(), "ok": temps_ready}
-            except Exception:
-                Log.exception("worker loop")
-            # ★ EC 故障熔断 ★ 只在真写过 EC 的时候才会真的去查
-            try:
-                self._ec_safety_watch()
-            except Exception:
-                Log.exception("worker/ec_watch")
-            self._stop_requested.wait(interval)
+    def _publish(self, frame):
+        sample = self._current
+        sample.update(cpu_mhz=frame.CpuMhz, cpu_max_mhz=frame.CpuMaxMhz, cpu_power=frame.CpuPower,
+                      gpu_core_mhz=frame.GpuCoreMhz, gpu_mem_mhz=frame.GpuMemoryMhz,
+                      gpu_power=frame.GpuPower, gpu_util=frame.GpuUsage, gpu_mem_util=frame.GpuMemoryUsage,
+                      gpu_mem_used=frame.GpuMemoryUsed, gpu_mem_total=frame.GpuMemoryTotal)
+        with self.lock:
+            self.latest = sample
+        try:
+            if any(sample[key] is not None for key in ("cpu", "gpu", "fan_rpm1", "fan_rpm2", "fan_rpm3")):
+                cpu_fan, gpu_fan = sample["cpu_fan"], sample["gpu_fan"]
+                if not self.ec.native:
+                    cpu_fan = fan_pct(cpu_fan, frame.CpuFan, 0)
+                    gpu_fan = fan_pct(gpu_fan, frame.GpuFan, 1)
+                self.history.add(frame.Cpu, frame.Gpu, cpu_fan, gpu_fan, frame.CpuFan, frame.GpuFan,
+                                 (frame.CpuMhz, frame.CpuPower, frame.GpuCoreMhz, frame.GpuMemoryMhz,
+                                  frame.GpuPower, frame.Battery, frame.Ac, "本机" if self.ec.dry_run else "软件",
+                                  frame.Ssd, frame.Board, frame.Bridge, frame.Zone,
+                                  frame.RamUsed, frame.RamTotal, frame.RamPercent))
+        except Exception:
+            Log.exception("worker/history")
+        try:
+            self._ec_safety_watch()
+        except Exception:
+            Log.exception("worker/ec_watch")
+        return int(self.cfg.get("control", "poll_ms", default=5000))
 
 
     def _ec_safety_watch(self) -> None:
         """按时间窗口检查 EC 超时，达到阈值后恢复本机调度并保存只读模式。"""
-        if not self.running or self.ec.dry_run or not self.ec.restore_required:
+        if self.use_sim or not self.running or self.ec.dry_run or not self.ec.restore_required:
             return                      # 没在写，就没必要查
         if getattr(self, "ec_fused", False) or not self.cfg.get("control", "ec_fuse_enabled", default=True):
             return

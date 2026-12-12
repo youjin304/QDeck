@@ -15,17 +15,39 @@ import sys
 import threading
 import time
 
+APP_VERSION = "5.36"
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(description=f"QDeck {APP_VERSION}")
+    parser.add_argument("--sim", action="store_true")
+    parser.add_argument("--dry-run", "--dryrun", action="store_true")
+    parser.add_argument("--no-elevate", action="store_true")
+    parser.add_argument("--tray", "--startup", action="store_true")
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--memory-report", type=Path)
+    parser.add_argument("--cpu-pl1-worker", nargs=3, help=argparse.SUPPRESS)
+    return parser.parse_args(argv)
+
+
+# Keep the Qt imports below the read-only tray entry point.
+_startup = None
+if __name__ == "__main__" and {"--tray", "--startup"}.intersection(sys.argv[1:]):
+    from qdeck_tray import prepare
+    _startup = prepare(arguments(None))
+
 from PySide6.QtCore import (
     QByteArray, QEasingCurve, QEvent, QFileSystemWatcher, QParallelAnimationGroup, QPoint, QPointF, QProcess,
     QPropertyAnimation, QRect, QRegularExpression, QSignalBlocker, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QFontDatabase, QIcon, QKeySequence, QPainter, QPalette,
+    QColor, QCursor, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPalette,
     QPen, QPixmap, QPixmapCache, QRegularExpressionValidator, QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QButtonGroup, QDialog,
-    QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout,
+    QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QProgressBar,
     QScrollArea, QSlider, QSpinBox, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
@@ -39,20 +61,21 @@ import qdeck_ec_trace
 import qdeck_hardware
 import qdeck_power
 import qdeck_windows
+import qdeck_tray
 from qdeck_camera import built_in_camera, set_camera_enabled
 from qdeck_dialogs import MessageDialog, PanelDialog, dialog_color, dialog_file, dialog_text
 from qdeck_power import EnergySaverNotifications
 from qdeck_widgets import (
-    AnimatedMenu, ComboBox, CurvePlot, LightingPreview, Navigation, OverviewIcon, PeripheralControl,
-    Plot, Switch, button, card, colors, fade_window, glyph_icon, label, motion_enabled,
+    GAP, GRID, PAGE_INSET, SECTION_GAP, UI_FONT, AnimatedMenu, ComboBox, CurvePlot,
+    LightingPreview, Navigation, OverviewIcon, PeripheralControl, Plot, Switch, TraceSwatch,
+    button, card, colors, fade_window, glyph_icon, label, motion_enabled,
     row, setting_row, stylesheet,
 )
 
 
-APP_VERSION = "5.35.7"
 NO_FAILURE_RESULT = object()
 UI_REFRESH_MS = 300
-TRAY_REFRESH_MS = 1000
+TRAY_REFRESH_MS = 3000
 TEXT_SIZES = (80, 90, 100, 110, 125, 140)
 FAN_CONTROL_UNAVAILABLE = "风扇由固件调速。当前机型的写入通道尚未验证，无法启用跟随曲线。"
 THEMES = (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"), ("custom", "自定义"))
@@ -76,7 +99,7 @@ class FontChoices(ComboBox):
     def __init__(self, current):
         super().__init__()
         self.populated = False
-        self.addItem("系统默认", "")
+        self.addItem(f"默认（{UI_FONT}）", "")
         if current:
             self.addItem(current, current)
             self.setCurrentIndex(1)
@@ -110,8 +133,8 @@ def scroll_page():
     scroll.setWidgetResizable(True)
     body = QWidget()
     layout = QVBoxLayout(body)
-    layout.setContentsMargins(4, 2, 9, 8)
-    layout.setSpacing(12)
+    layout.setContentsMargins(0, GRID, 0, GAP)
+    layout.setSpacing(SECTION_GAP)
     scroll.setWidget(body)
     return scroll, layout
 
@@ -169,15 +192,17 @@ class Window(QWidget):
     activation = Signal()
     hotkey = Signal(str)
     energy_saver_changed = Signal(bool)
+    sample_ready = Signal()
 
-    def __init__(self, cfg, options):
+    def __init__(self, cfg, options, startup=None):
         super().__init__()
         self.cfg, self.options = cfg, options
         self.update_installer = None
         self.ec = self.worker = None
         self.monitor_starting = True
         self.light_panel = None
-        self.history = qdeck_ec.History(interval_s=cfg.get("control", "poll_ms") / 1000)
+        existing = startup.worker if startup else None
+        self.history = existing.history if existing else qdeck_ec.History(interval_s=cfg.get("control", "poll_ms") / 1000)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qdeck-io")
         self.jobs = []
         self.last_sample = None
@@ -191,14 +216,17 @@ class Window(QWidget):
         self.fan_restore_confirmed = True
         self.fuse_warned = False
         self.probe_warned = False
-        self.acpi_record_id = None
+        self.acpi_record_id = startup.record if existing else None
         self.acpi_last_timeout_at = None
         self.acpi_timeouts = 0
         self.acpi_access = None
+        self.active_page = None
         self.ec_dialog = None
         self.device_dialog = None
         self.energy_saver = None
         self.performance_pending = False
+        self.graphics_pending = False
+        self.light_write_pending = False
         self.next_perf = 0
         self.previous_perf = None
         self.power_source = None
@@ -219,6 +247,7 @@ class Window(QWidget):
         self.window_geometry_timer.timeout.connect(self.save_window_geometry)
         self.activation.connect(self.reveal)
         self.hotkey.connect(self.on_hotkey, Qt.ConnectionType.QueuedConnection)
+        self.sample_ready.connect(self.on_sample, Qt.ConnectionType.QueuedConnection)
         title = f"QDeck {APP_VERSION}"
         self.setWindowTitle(f"{title} · PL1 测试版" if qdeck_cpu_pl1_test.enabled() else title)
         self.setWindowIcon(self.app_icon())
@@ -240,12 +269,18 @@ class Window(QWidget):
             self.ec_check.timeout.connect(self.poll_ec_events)
             self.ec_check.start()
             QTimer.singleShot(0, self, self.poll_ec_events)
-        elif options.benchmark:
+        elif options.benchmark or options.tray:
             self.build_tray()
         self.clock = QTimer(self, interval=UI_REFRESH_MS)
         self.clock.timeout.connect(self.tick)
         self.clock.start()
-        self.run_io(self.start_monitor, self.monitor_ready, failure_result=None)
+        if existing:
+            existing.on_sample = self.sample_ready.emit
+            existing.history_only = False
+            self.monitor_ready((existing.ec, existing))
+            self.update_refresh_interval()
+        else:
+            self.run_io(self.start_monitor, self.monitor_ready, failure_result=None)
 
     def set_compact_minimum(self, area):
         self.setMinimumSize(min(900, area.width() - 16), min(560, area.height() - 48))
@@ -326,12 +361,7 @@ class Window(QWidget):
             self.toggle_fullscreen()
 
     def icon_path(self):
-        legacy = "" if self.cfg.get("ui", "qt_default_icon") else os.path.join(qdeck_data.icons_dir(), "icon.ico")
-        for path in (qdeck_data.custom_icon_path(), legacy,
-                     qdeck_data.find_asset("qdeck-shell.ico", "fancontrol.ico")):
-            if path and os.path.isfile(path):
-                return path
-        return ""
+        return qdeck_tray.icon_path(self.cfg)
 
     def app_icon(self):
         return QIcon(self.icon_path())
@@ -355,7 +385,8 @@ class Window(QWidget):
         qdeck_data.Log.write(f"[ec] QDeck {APP_VERSION} 启动 · {self.model} · {qdeck_ec.ec_timing_text(self.cfg)}")
         try:
             ec = qdeck_ec.ECController(self.cfg, simulated=self.options.sim)
-            worker = qdeck_ec.ControlWorker(self.cfg, ec, self.history, self.options.sim)
+            worker = qdeck_ec.ControlWorker(self.cfg, ec, self.history, self.options.sim,
+                                            on_sample=self.sample_ready.emit)
             worker.start()
             return ec, worker
         except Exception:
@@ -368,6 +399,7 @@ class Window(QWidget):
             self.status.setText("监控启动失败，见运行日志")
         else:
             self.ec, self.worker = result
+            self.worker.history_only = not self.isVisible()
             if self.device_dialog is not None:
                 self.device_dialog.set_firmware_identity(self.ec.native)
             self.update_status()
@@ -384,24 +416,35 @@ class Window(QWidget):
         clock = getattr(self, "clock", None)
         if clock is None:
             return
-        active = self.jobs or (self.isVisible() and not self.isMinimized())
-        interval = UI_REFRESH_MS if active else TRAY_REFRESH_MS
-        if clock.interval() != interval:
-            clock.setInterval(interval)
+        if self.jobs or (self.isVisible() and not self.isMinimized()):
+            interval = UI_REFRESH_MS
+        else:
+            perf = self.cfg.data["perf_mode"]
+            if self.options.sim or not (perf.get("auto_ac") or (perf.get("enabled") and perf.get("auto_fan"))):
+                clock.stop()
+                return
+            interval = TRAY_REFRESH_MS
+        if not clock.isActive() or clock.interval() != interval:
+            clock.start(interval)
+
+    def on_sample(self):
+        # A completed sample wakes the tray only after the safety check.
+        if not self.quitting and self.worker is not None and not self.isVisible():
+            self.update_ec_notice()
 
     def build(self):
         QApplication.instance().setProperty("qdeckMotion", self.cfg.get("ui", "animations", default=True))
         root = QVBoxLayout(self)
-        root.setContentsMargins(19, 14, 19, 12)
-        root.setSpacing(11)
+        root.setContentsMargins(PAGE_INSET, SECTION_GAP, PAGE_INSET, GAP)
+        root.setSpacing(SECTION_GAP)
         toolbar = QFrame()
         toolbar.setProperty("card", True)
         toolbar.setProperty("surface", "toolbar")
         bar = QHBoxLayout(toolbar)
-        bar.setContentsMargins(12, 7, 8, 7)
-        bar.setSpacing(6)
+        bar.setContentsMargins(SECTION_GAP, GAP, GAP, GAP)
+        bar.setSpacing(GAP)
         bar.addWidget(label("QDeck", "section"))
-        bar.addSpacing(12)
+        bar.addSpacing(GAP)
         self.nav = QButtonGroup(self)
         self.navigation = Navigation()
         for index, (caption, icon) in enumerate(zip(
@@ -429,7 +472,7 @@ class Window(QWidget):
         root.addWidget(self.stack, 1)
         status_row = QHBoxLayout()
         self.status = label("正在启动监控…", "muted")
-        self.timestamp = label("", "muted")
+        self.timestamp = label("", "muted", numeric=True)
         self.feedback = label("", "muted")
         self.ec_notice = button("", self.show_ec_diagnostics)
         self.ec_notice.setProperty("ecNotice", True)
@@ -442,7 +485,8 @@ class Window(QWidget):
         root.addLayout(status_row)
         self.update_theme_button()
         self.update_window_button()
-        self.goto(OVERVIEW)
+        if not self.options.tray:
+            self.goto(OVERVIEW)
         for tab in self.nav.buttons():
             self.update_nav_icon(tab)
 
@@ -550,51 +594,47 @@ class Window(QWidget):
         title.addWidget(self.ec_button)
         main.addLayout(title)
 
-        summary, summary_box = card()
-        summary.setProperty("surface", "summary")
-        cells = QHBoxLayout()
+        grid = QGridLayout()
+        grid.setSpacing(SECTION_GAP)
+        for column in range(3):
+            grid.setColumnStretch(column, 1)
         self.device_values = {}
-        for key, caption in (("disk", "系统盘"), ("battery", "电池"), ("model", "机型")):
-            cell = QHBoxLayout()
-            cell.setSpacing(9)
+        for column, (key, caption) in enumerate((("disk", "系统盘"), ("battery", "电池"), ("model", "机型"))):
+            cell, box = card()
             icon = OverviewIcon(key, self.palette_colors, large=True)
-            cell.addWidget(icon)
-            col = QVBoxLayout()
-            col.setSpacing(3)
-            col.addWidget(label(caption, "muted"))
-            value = label(self.model if key == "model" else "—", "section")
+            row(box, icon, label(caption, "muted"))
+            value = label(self.model if key == "model" else "—", "section", numeric=True)
             value.setWordWrap(True)
-            col.addWidget(value)
-            cell.addLayout(col, 1)
-            cells.addLayout(cell, 1)
+            box.addWidget(value)
+            box.addStretch()
+            grid.addWidget(cell, 0, column)
             self.device_values[key] = value
             if key == "battery":
                 self.battery_icon = icon
-        summary_box.addLayout(cells)
-        main.addWidget(summary)
 
-        readings = QHBoxLayout()
         self.chip_values = {}
-        for chip in ("CPU", "GPU"):
+        for column, chip in enumerate(("CPU", "GPU")):
             item, box = self.overview_card(chip, chip.lower())
-            value, detail = label("—", "metric"), label("", "muted")
-            secondary = label("", "muted")
-            value.setProperty("chip", chip)
+            value = label("—", "metric", numeric=True)
+            detail = label("", "muted", numeric=True)
+            secondary = label("", "muted", numeric=True)
+            secondary.setWordWrap(True)
             box.addWidget(value)
             box.addWidget(detail)
             box.addWidget(secondary)
+            box.addStretch()
             self.chip_values[chip] = value, detail, secondary
-            readings.addWidget(item, 1)
+            grid.addWidget(item, 1, column)
         item, box = self.overview_card("内存与显存", "memory")
         self.memory_usage = self.usage_meter(box, "系统内存")
-        self.video_usage = self.usage_meter(box, "专用显存", vram=True)
-        self.system_fan = label("", "muted")
+        self.video_usage = self.usage_meter(box, "专用显存")
+        self.system_fan = label("", "muted", numeric=True)
         self.system_fan.hide()
         box.addWidget(self.system_fan)
-        readings.addWidget(item, 1)
-        main.addLayout(readings)
+        grid.addWidget(item, 1, 2)
         performance, box = self.overview_card("性能模式", "performance")
         modes = QHBoxLayout()
+        modes.setSpacing(GAP)
         box.addLayout(modes)
         self.performance_buttons = {}
         for key, name, *_ in qdeck_windows.PERF_MODES:
@@ -609,7 +649,8 @@ class Window(QWidget):
 
             self.cpu_pl1_test = CpuPl1TestPanel(self, read_only=self.options.dry_run or self.options.sim)
             box.addWidget(self.cpu_pl1_test)
-        main.addWidget(performance)
+        grid.addWidget(performance, 2, 0, 1, 3)
+        main.addLayout(grid)
         self.show_performance(self.current_performance())
         main.addStretch()
         return page
@@ -619,34 +660,38 @@ class Window(QWidget):
         row(box, OverviewIcon(icon, self.palette_colors), label(caption, "section"))
         return frame, box
 
-    def usage_meter(self, parent, name, *, vram=False):
+    def usage_meter(self, parent, name):
         heading = QHBoxLayout()
         heading.addWidget(label(name, "muted"))
         heading.addStretch()
-        reading = label("—")
+        reading = label("—", numeric=True)
         reading.setAccessibleName(name)
         heading.addWidget(reading)
         meter = QProgressBar(textVisible=False, maximum=100)
-        meter.setFixedHeight(6)
+        meter.setFixedHeight(GRID)
         meter.setAccessibleName(name + "占用")
-        if vram:
-            meter.setProperty("vram", True)
+        capacity = label("—", "muted", numeric=True)
+        capacity.setWordWrap(True)
+        capacity.setAccessibleName(name + "已用与总量")
         group = QVBoxLayout()
-        group.setSpacing(4)
+        group.setSpacing(GRID)
         group.addLayout(heading)
         group.addWidget(meter)
+        group.addWidget(capacity)
         parent.addLayout(group)
-        return reading, meter
+        return reading, meter, capacity
 
     @staticmethod
     def update_usage(widgets, used, total):
-        reading, meter = widgets
+        reading, meter, capacity = widgets
         if used is None or total is None or total <= 0:
             reading.setText("—")
+            capacity.setText("—")
             meter.setValue(0)
             return
         percent = min(100, max(0, round(100 * used / total)))
-        reading.setText(f"{qdeck_hardware.fmt_bytes(used)} / {qdeck_hardware.fmt_bytes(total)}  ·  {percent}%")
+        reading.setText(f"{percent}%")
+        capacity.setText(f"{qdeck_hardware.fmt_bytes(used)} / {qdeck_hardware.fmt_bytes(total)}")
         meter.setValue(percent)
 
     def show_device_details(self):
@@ -709,7 +754,8 @@ class Window(QWidget):
         if name == self.mode():
             return
         self.cfg.set(name, "current_mode")
-        self.load_curves()
+        if hasattr(self, "curves"):
+            self.load_curves()
 
     def load_curves(self):
         mode = self.mode()
@@ -982,11 +1028,12 @@ class Window(QWidget):
         segmented(controls, [(i, f"{i} 分钟") for i in sorted({2, 5, 10, 30, 60, minutes})],
                   minutes, self.history_range)
         controls.addStretch()
-        self.history_text = label("", "muted")
+        self.history_text = label("", "muted", numeric=True)
+        self.history_text.setWordWrap(True)
         box.addWidget(self.history_text)
         main.addWidget(frame)
         self.history_plot = self.history_panel(main, "温度")
-        self.history_fans = self.history_panel(main, "风扇转速", percent=True)
+        self.history_fans = self.history_panel(main, "风扇百分比", percent=True)
         return page
 
     def history_panel(self, main, title, *, percent=False):
@@ -994,10 +1041,10 @@ class Window(QWidget):
         header = QHBoxLayout()
         header.addWidget(label(title, "section"))
         header.addStretch()
+        header.setSpacing(GAP)
         for chip in ("CPU", "GPU"):
-            legend = label(f"● {chip}")
-            legend.setProperty("legend", chip.lower())
-            header.addWidget(legend)
+            header.addWidget(TraceSwatch(self.palette_colors, chip.lower()))
+            header.addWidget(label(chip, "muted"))
         box.addLayout(header)
         plot = Plot(self.palette_colors, self.unit, percent=percent)
         plot.setMinimumHeight(130)
@@ -1048,12 +1095,23 @@ class Window(QWidget):
             gpu_temp.append((x, sample[2]))
             cpu_fan.append((x, sample[3]))
             gpu_fan.append((x, sample[4]))
-        self.history_plot.set_series([("cpu", cpu_temp), ("gpu", gpu_temp)], minutes)
-        self.history_fans.set_series([("cpu", cpu_fan), ("gpu", gpu_fan)], minutes)
+        cpu_low = min((v for _, v in cpu_temp if v is not None), default=None)
+        gpu_low = min((v for _, v in gpu_temp if v is not None), default=None)
         cpu_peak = max((v for _, v in cpu_temp if v is not None), default=None)
         gpu_peak = max((v for _, v in gpu_temp if v is not None), default=None)
-        self.history_text.setText(f"{len(cpu_temp)} 条样本    "
-                                  f"CPU 峰值 {self.temp(cpu_peak)}    GPU 峰值 {self.temp(gpu_peak)}")
+        lowest = min((v for v in (cpu_low, gpu_low) if v is not None), default=None)
+        highest = max((v for v in (cpu_peak, gpu_peak) if v is not None), default=None)
+        self.history_plot.set_series([("cpu", cpu_temp), ("gpu", gpu_temp)], minutes,
+                                     temperature_range=(lowest, highest))
+        self.history_fans.set_series([("cpu", cpu_fan), ("gpu", gpu_fan)], minutes)
+
+        def limits(low, high):
+            if low == high:
+                return self.temp(high)
+            return f"{qdeck_windows.fmt_temp(low, self.unit())}–{self.temp(high)}"
+
+        self.history_text.setText(f"{len(cpu_temp)} 条样本 · CPU {limits(cpu_low, cpu_peak)}"
+                                  f" · GPU {limits(gpu_low, gpu_peak)}")
 
     def refresh_view(self):
         if not self.isVisible() and getattr(self, "shown_once", False):
@@ -1094,7 +1152,7 @@ class Window(QWidget):
             try:
                 disk = shutil.disk_usage(drive + os.sep)
                 self.device_values["disk"].setText(
-                    f"{drive}  剩余 {qdeck_hardware.fmt_bytes(disk.free)} / {qdeck_hardware.fmt_bytes(disk.total)}")
+                    f"{drive}  可用 {qdeck_hardware.fmt_bytes(disk.free)} / {qdeck_hardware.fmt_bytes(disk.total)}")
             except OSError:
                 self.device_values["disk"].setText("—")
             mem = qdeck_hardware.mem_status() or {}
@@ -1102,7 +1160,10 @@ class Window(QWidget):
 
     def set_energy_saver(self, enabled):
         self.energy_saver = enabled
-        self.refresh_battery()
+        if self.active_page == OVERVIEW and self.isVisible():
+            self.refresh_battery()
+        else:
+            self.last_details = 0
 
     def refresh_battery(self):
         battery = qdeck_power.battery_status() or {}
@@ -1284,7 +1345,8 @@ class Window(QWidget):
         menu.addAction("显示 QDeck", self.reveal)
         menu.addAction("EC 诊断", self.show_ec_diagnostics)
         apply = menu.addAction("立即应用风扇曲线", self.apply_now)
-        menu.addAction("切换按键屏蔽", self.toggle_keyblock)
+        keyblock = menu.addAction("切换按键屏蔽", self.toggle_keyblock)
+        keyblock.setEnabled(not self.options.sim)
         menu.addSeparator()
         touchpad = menu.addAction("触摸板", self.toggle_touchpad)
         camera = menu.addAction("内置摄像头", self.toggle_camera)
@@ -1292,7 +1354,7 @@ class Window(QWidget):
         menu.addAction("退出", self.shutdown)
 
         def refresh_actions():
-            apply.setEnabled(bool(self.ec and self.ec.ready and self.worker.running))
+            apply.setEnabled(bool(not self.options.sim and self.ec and self.ec.ready and self.worker.running))
             if self.options.sim or self.options.benchmark:
                 touchpad.setEnabled(False)
                 camera.setEnabled(False)
@@ -1326,7 +1388,7 @@ class Window(QWidget):
         surface.setProperty("toastSurface", True)
         outer.addWidget(surface)
         content = QHBoxLayout(surface)
-        content.setContentsMargins(14, 13, 14, 13)
+        content.setContentsMargins(SECTION_GAP, 3 * GRID, SECTION_GAP, 3 * GRID)
         if icon:
             content.addWidget(OverviewIcon(icon, self.palette_colors))
         text = label(message, "section")
@@ -1379,10 +1441,17 @@ class Window(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self.worker:
+            self.worker.history_only = False
+        if self.active_page is None:
+            self.goto(OVERVIEW)
+        self.next_perf = 0
         self.update_refresh_interval()
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        if self.worker:
+            self.worker.history_only = True
         self.update_refresh_interval()
 
     def changeEvent(self, event):
@@ -1426,6 +1495,9 @@ class Window(QWidget):
 
     def shutdown(self):
         if self.quitting:
+            return
+        if self.graphics_pending:
+            self.show_toast("显卡操作进行中，请完成后再退出")
             return
         self.save_window_geometry()
         if self.cpu_pl1_test is not None:
@@ -1505,11 +1577,11 @@ class Window(QWidget):
         page = QWidget()
         layout = QHBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(13)
-        side, sidebar = card("设置")
+        layout.setSpacing(SECTION_GAP)
+        side, sidebar = card()
         side.setProperty("surface", "rail")
         rail = QScrollArea()
-        rail.setFixedWidth(202)
+        rail.setFixedWidth(8 * PAGE_INSET)
         rail.setWidgetResizable(True)
         rail.setWidget(side)
         navigation = Navigation(vertical=True, subtle=True)
@@ -1519,6 +1591,7 @@ class Window(QWidget):
         self.setting_title = label("", "title")
         main.addWidget(self.setting_title)
         self.setting_content = QVBoxLayout()
+        self.setting_content.setSpacing(SECTION_GAP)
         main.addLayout(self.setting_content)
         main.addStretch()
         self.setting_pages = {}
@@ -1533,6 +1606,7 @@ class Window(QWidget):
                 ("控制模式", self.control_settings),
                 ("性能联动", self.performance_settings),
                 ("采样与保护", self.timing_settings),
+                ("显卡模式", self.graphics_settings),
             )),
             ("快捷键", (("全局快捷键", self.hotkey_settings),)),
             ("系统", (
@@ -1584,11 +1658,12 @@ class Window(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(SECTION_GAP)
         frame, box = card("文字与温度")
         form = QFormLayout()
-        form.setHorizontalSpacing(16)
+        form.setHorizontalSpacing(SECTION_GAP)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         units = ComboBox()
         units.addItem("摄氏度 °C", "C")
         units.addItem("华氏度 °F", "F")
@@ -1614,7 +1689,7 @@ class Window(QWidget):
         font.currentTextChanged.connect(font.setToolTip)
         font.setToolTip(font.currentText())
         font_row = QHBoxLayout()
-        font_row.setSpacing(8)
+        font_row.setSpacing(GAP)
         font_row.addWidget(font)
         font_row.addWidget(button("导入字体…", lambda: self.import_font(font)))
         font_row.addStretch()
@@ -1623,21 +1698,13 @@ class Window(QWidget):
         box.addLayout(form)
         layout.addWidget(frame)
         layout.addWidget(display_settings(self))
-        if not (self.options.sim or self.options.benchmark):
-            console = qdeck_windows.find_official_cc_exe()
-            if console:
-                frame, box = card("显卡模式")
-                setting_row(box, "独显直连 / 混合模式",
-                            button("打开官方控制台…", lambda: self.open_display_console(console)), last=True)
-                layout.addWidget(frame)
         return page
 
-    def open_display_console(self, path):
-        try:
-            os.startfile(path, cwd=os.path.dirname(path))
-        except OSError:
-            qdeck_data.Log.exception("打开官方控制台")
-            self.curve_notice("显卡模式", "无法打开官方控制台，请检查厂商控制台是否仍已安装。")
+    def graphics_settings(self):
+        from qdeck_screen_panel import demo_display_settings, graphics_settings
+        if self.options.sim or self.options.benchmark:
+            return demo_display_settings(lambda: self.goto(PERIPHERALS))
+        return graphics_settings(self)
 
     def import_font(self, field):
         source = dialog_file(self, "导入字体", "", "字体 (*.ttf *.otf *.ttc)")
@@ -1773,7 +1840,7 @@ class Window(QWidget):
             ready = bool(self.ec and self.ec.can_change_lights and not self.options.dry_run)
             self.light_apply.setVisible(ready)
             self.light_apply.setEnabled(ready and not self.light_write_pending)
-            self.light_status.setText("亮度、灯效和恢复默认用于预览" if ready else "灯光预览")
+            self.light_status.setText("开关、亮度、灯效和恢复默认用于预览" if ready else "灯光预览")
         if self.device_profile.has_fan_control and hasattr(self, "control_group"):
             read_only, follow = self.control_group.buttons()
             available, following = self.fan_control_state() if control_state is None else control_state
@@ -1794,18 +1861,37 @@ class Window(QWidget):
                 text = self.ec.probe_msg
             self.control_readiness.setText(text)
 
-    def light_settings(self):
-        frame, box = card("灯光")
-        zones = self.device_profile.light_zones
+    def light_settings(self, *, preview_profile=None):
+        simulation = preview_profile is not None
+        if not simulation:
+            frame, box = card("灯光")
+        else:
+            frame = QWidget()
+            frame.setProperty("panel", True)
+            box = QVBoxLayout(frame)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(SECTION_GAP)
+        profile = preview_profile if simulation else self.device_profile
+        zones = profile.light_zones
         if not zones:
-            box.addWidget(label("本机未开放软件灯光控制。", "muted"))
+            box.addWidget(label("该机型未开放软件灯光控制。" if preview_profile else
+                                "本机未开放软件灯光控制。", "muted"))
             return frame
 
-        self.light_panel = frame
-        self.light_status = label("", "muted")
-        box.addWidget(self.light_status)
-        preview = LightingPreview({zone for zone, _ in zones}, self.palette_colors, self.device_profile.board)
-        box.addWidget(preview)
+        order = (3, 4, 5, 8, 7)
+        zones = tuple(sorted(zones, key=lambda entry: order.index(entry[0])))
+        if not simulation:
+            self.light_panel = frame
+            self.light_status = label("", "muted")
+            box.addWidget(self.light_status)
+        preview = LightingPreview({zone for zone, _ in zones}, self.palette_colors, profile.board)
+        columns = QHBoxLayout()
+        columns.setSpacing(SECTION_GAP)
+        visual = QVBoxLayout()
+        visual.setSpacing(GAP)
+        visual.addWidget(preview)
+        columns.addLayout(visual, 2)
+        box.addLayout(columns)
 
         hex_color = QLineEdit()
         hex_color.setAccessibleName("灯区十六进制颜色")
@@ -1817,10 +1903,21 @@ class Window(QWidget):
         brightness.setAccessibleName("亮度")
         brightness.setRange(0, 100)
         brightness.setMinimumWidth(110)
-        brightness_value = label("", "muted")
+        brightness_value = label("", "muted", numeric=True)
+        effect_caption, brightness_caption = label("灯效"), label("亮度")
+        light_toggle = Switch()
+        selection_title = label("", "section")
+        captions = dict(zones)
 
         def select_zone(zone):
             preview.select_zone(zone)
+            zone_buttons[zone].setChecked(True)
+            keyboard = zone in preview.KEYBOARD_ZONES
+            selection_title.setText(captions[zone])
+            light_toggle.setText("键盘灯光" if keyboard else "灯光")
+            light_toggle.setChecked(preview.lights_on[zone])
+            effect_caption.setText("键盘灯效" if keyboard else "灯效")
+            brightness_caption.setText("键盘亮度" if keyboard else "亮度")
             hex_color.setText(preview.zone_colors[zone].name().upper())
             with QSignalBlocker(effect), QSignalBlocker(brightness):
                 effect.clear()
@@ -1852,10 +1949,11 @@ class Window(QWidget):
             select_zone(preview.active_zone)
 
         zone_row = QHBoxLayout()
-        box.addLayout(zone_row)
-        segmented(zone_row, zones, preview.active_zone, select_zone)
-        for index in range(zone_row.count()):
-            zone_row.setStretch(index, 1)
+        visual.addLayout(zone_row)
+        group = segmented(zone_row, zones, preview.active_zone, select_zone)
+        zone_buttons = {zone: tab for (zone, _), tab in zip(zones, group.buttons(), strict=True)}
+        preview.zone_clicked.connect(select_zone)
+        zone_row.setStretch(0, 1)
         swatches = []
         for color in ("#FFFFFF", "#FC6E68", "#FFA778", "#FFCF72", "#5AE1AD", "#64E4E9", "#78A7FF", "#BA92FF"):
             swatch = button("", lambda checked=False, color=color: choose_swatch(color))
@@ -1865,24 +1963,93 @@ class Window(QWidget):
             swatch.setStyleSheet(f"QPushButton {{ background: {color}; padding: 0; }}")
             swatches.append(swatch)
         reset_button = button("恢复默认", reset)
-        reset_button.setToolTip("恢复当前灯区的预览默认值")
-        captions = dict(zones)
-        self.light_write_pending = False
-        self.light_apply = button("写入颜色", lambda: self.apply_light_color(
-            preview.active_zone, captions[preview.active_zone], preview.zone_colors[preview.active_zone]))
-        row(box, label("颜色"), hex_color, *swatches, self.light_apply)
-        row(box, label("灯效"), effect, label("亮度"), brightness, brightness_value, reset_button)
+        reset_button.setToolTip("恢复当前颜色与灯组设置")
+        light_toggle.clicked.connect(lambda enabled: preview.set_lights_on(preview.active_zone, enabled))
+        controls = QFrame()
+        controls.setProperty("surface", "lightingControls")
+        controls.setMinimumWidth(270)
+        controls.setMaximumWidth(390)
+        fields = QGridLayout(controls)
+        fields.setContentsMargins(SECTION_GAP, SECTION_GAP, SECTION_GAP, SECTION_GAP)
+        fields.setHorizontalSpacing(GAP)
+        fields.setVerticalSpacing(SECTION_GAP)
+        fields.setColumnStretch(1, 1)
+        fields.setRowStretch(6, 1)
+        fields.addWidget(selection_title, 0, 0, 1, 3)
+        fields.addWidget(light_toggle, 1, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
+        fields.addWidget(label("颜色"), 2, 0)
+        fields.addWidget(hex_color, 2, 1, 1, 2, Qt.AlignmentFlag.AlignRight)
+        palette = QHBoxLayout()
+        palette.setSpacing(GRID)
+        for swatch in swatches:
+            swatch.setFixedSize(24, 24)
+            palette.addWidget(swatch)
+        palette.addStretch()
+        fields.addLayout(palette, 3, 0, 1, 3)
+        fields.addWidget(effect_caption, 4, 0)
+        fields.addWidget(effect, 4, 1, 1, 2)
+        fields.addWidget(brightness_caption, 5, 0)
+        fields.addWidget(brightness, 5, 1)
+        fields.addWidget(brightness_value, 5, 2, Qt.AlignmentFlag.AlignRight)
+        actions = QHBoxLayout()
+        actions.setSpacing(GAP)
+        actions.addWidget(reset_button)
+        if not simulation:
+            self.light_apply = button("写入颜色", lambda: self.apply_light_color(
+                preview.active_zone, captions[preview.active_zone], preview.zone_colors[preview.active_zone]))
+            actions.addWidget(self.light_apply)
+        actions.addStretch()
+        fields.addLayout(actions, 7, 0, 1, 3)
+        columns.addWidget(controls, 1)
         hex_color.textEdited.connect(change_color)
         hex_color.editingFinished.connect(finish_color)
         effect.currentIndexChanged.connect(change_effect)
         brightness.valueChanged.connect(change_effect)
         select_zone(preview.active_zone)
-        self.update_device_controls()
+        if not simulation:
+            self.update_device_controls()
+        return frame
+
+    def light_preview_settings(self):
+        profiles = (
+            ("雷神 911X", "NLXB", 0x30, 0x010D),
+            ("雷神 ZERO", "NLZD", 0x32, 0x0200),
+            ("雷神猎刃 16", "NL5", 0x34, 0x0200),
+        )
+        frame, layout = card()
+        picker = ComboBox()
+        picker.setAccessibleName("灯光预览机型")
+        for caption, board, sku, protocol in profiles:
+            base = qdeck_hardware.DeviceProfile(caption, board)
+            picker.addItem(caption, qdeck_hardware.firmware_profile(base, sku, protocol, "other"))
+        header = QHBoxLayout()
+        header.setSpacing(GAP)
+        header.addWidget(label("灯光预览", "section"))
+        header.addStretch()
+        header.addWidget(picker)
+        layout.addLayout(header)
+        remembered = next((index for index, (_, board, _, _) in enumerate(profiles)
+                           if board == self.device_profile.board), 0)
+        picker.setCurrentIndex(remembered)
+        panel = self.light_settings(preview_profile=picker.currentData())
+        layout.addWidget(panel)
+
+        def select_model():
+            nonlocal panel
+            layout.removeWidget(panel)
+            panel.hide()
+            panel.setParent(None)
+            panel.deleteLater()
+            panel = self.light_settings(preview_profile=picker.currentData())
+            layout.addWidget(panel)
+
+        picker.currentIndexChanged.connect(select_model)
         return frame
 
     def apply_light_color(self, zone, caption, color):
         ec = self.ec
-        if self.quitting or self.light_write_pending or self.options.dry_run or not (ec and ec.can_change_lights):
+        if (self.quitting or self.light_write_pending or self.graphics_pending or self.options.dry_run
+                or not (ec and ec.can_change_lights)):
             return
         rgb = color.red(), color.green(), color.blue()
         self.light_write_pending = True
@@ -1902,7 +2069,7 @@ class Window(QWidget):
             return
         available, following = self.fan_control_state()
         self.update_device_controls((available, following))
-        if self.fan_restore_pending or (following and not dry):
+        if self.fan_restore_pending or (following and not dry) or (self.graphics_pending and not dry):
             return
         if self.options.sim or self.options.dry_run or not self.ec or not self.worker or not self.worker.running:
             MessageDialog.information(self, "只读监控", "当前会话只能监控。")
@@ -1970,14 +2137,18 @@ class Window(QWidget):
     def current_performance(self):
         if self.options.sim or self.options.benchmark:
             return ""
-        return qdeck_windows.perf_mode_of_scheme(qdeck_windows.active_power_scheme())
+        guid = qdeck_windows.active_power_scheme().lower().strip("{}")
+        self.standalone_power = guid in qdeck_windows.QDECK_POWER_GUIDS.values()
+        return qdeck_windows.perf_mode_of_scheme(guid)
 
     def show_performance(self, key):
+        if not hasattr(self, "performance_buttons"):
+            return
         for value, choice in self.performance_buttons.items():
             choice.setChecked(value == key)
         info = qdeck_windows.PERF_MODE_INFO.get(key)
-        self.performance_text.setText(
-            f"当前电源方案 · {info[0]}" if info else "当前使用其他电源方案")
+        origin = "QDeck 电源方案" if getattr(self, "standalone_power", False) else "当前电源方案"
+        self.performance_text.setText(f"{origin} · {info[0]}" if info else "当前使用其他电源方案")
 
     def firmware_backend(self):
         if (qdeck_hardware.GmWmiSensors.CODE_MODE not in self.device_profile.firmware_writes
@@ -1991,7 +2162,7 @@ class Window(QWidget):
     def apply_performance(self, key, *, manual=True):
         current = self.current_performance()
         self.show_performance(current)
-        if self.quitting or self.performance_pending:
+        if self.quitting or self.performance_pending or self.graphics_pending:
             return
         if self.options.sim or self.options.benchmark:
             MessageDialog.information(self, "性能模式", "当前会话无法切换系统性能模式。")
@@ -2021,10 +2192,9 @@ class Window(QWidget):
         if key == self.current_performance():
             return None, ""
         needs_ac = key in qdeck_windows.BATTERY_BLOCKED_MODES
-        if needs_ac and qdeck_windows.on_battery():
-            return False, "切换前已断开电源。"
-        if not qdeck_windows.set_active_power_scheme(qdeck_windows.PERF_MODE_INFO[key][1]):
-            return False, "系统未能切换电源方案。请确认已安装 ControlCenter 的电源方案。"
+        ok, detail = qdeck_windows.activate_performance(key)
+        if not ok:
+            return False, detail
         if source is None:
             return True, ""
         cancelled = "电源方案已切换。运行状态已变化，固件功耗联动已取消。"
@@ -2038,7 +2208,7 @@ class Window(QWidget):
         ok, detail = source.set_power_mode(number)
         if not ok:
             return True, f"电源方案已切换。EC 功耗联动失败。\n{detail}"
-        if not qdeck_windows.set_control_center_mode(number, allow_fallback=not source.profile.probe_firmware_identity):
+        if not qdeck_windows.set_control_center_mode(number):
             return True, "已读回固件功耗档位。ControlCenter 未能保存该档位，可能恢复原设置。"
         return True, ""
 
@@ -2063,7 +2233,7 @@ class Window(QWidget):
         now = time.monotonic()
         if now < self.next_perf:
             return
-        self.next_perf = now + 3
+        self.next_perf = now + 3 if self.isVisible() else now
         cfg = self.cfg.data["perf_mode"]
         scheme = self.current_performance()
         self.show_performance(scheme)
@@ -2128,41 +2298,56 @@ class Window(QWidget):
     def peripherals_page(self):
         page, layout = scroll_page()
         layout.addWidget(label("外设", "title"))
-        frame = QFrame()
-        frame.setProperty("card", True)
-        frame.setMaximumWidth(720)
-        strip = QHBoxLayout(frame)
-        strip.setContentsMargins(5, 5, 5, 5)
-        strip.setSpacing(2)
+        preview_lighting = self.options.sim and not self.options.benchmark
+        if preview_lighting:
+            layout.addWidget(self.light_preview_settings())
+        frame, devices = card("输入与摄像头")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(GAP)
+        grid.setVerticalSpacing(GAP)
+        devices.addLayout(grid)
         self.peripheral_controls = {}
         self.next_peripheral_check = 0.0
-        for key, title, change, settings in (("touchpad", "触摸板", self.toggle_touchpad, "devices-touchpad"),
-                                              ("camera", "内置摄像头", self.toggle_camera, "camera")):
-            self.add_peripheral_controls(strip, key, title, change, settings)
-        controls = QHBoxLayout()
-        controls.addStretch(1)
-        controls.addWidget(frame, 4)
-        controls.addStretch(1)
-        layout.addLayout(controls)
-        layout.addWidget(self.light_settings())
+        for index, (key, title, change, settings) in enumerate((
+                ("touchpad", "触摸板", self.toggle_touchpad, "devices-touchpad"),
+                ("camera", "内置摄像头", self.toggle_camera, "camera"))):
+            self.add_peripheral_controls(grid, index, key, title, change, settings)
+        for separator in (1, 3, 5):
+            line = QFrame()
+            line.setProperty("peripheralDivider", True)
+            line.setFixedWidth(1)
+            grid.addWidget(line, 1, separator)
+        layout.addWidget(frame)
+        if not preview_lighting:
+            layout.addWidget(self.light_settings())
         layout.addWidget(self.key_settings())
         layout.addStretch()
         return page
 
     def key_settings(self):
         frame, box = card("按键屏蔽")
-        for key, caption, _ in qdeck_windows.KEY_BLOCK_ITEMS:
-            box.addWidget(self.config_switch("keys", key, caption))
-        box.addWidget(self.config_switch("keys", "block_on_start", "启动时启用"))
+        fields = QGridLayout()
+        fields.setHorizontalSpacing(SECTION_GAP)
+        fields.setVerticalSpacing(GAP)
+        fields.setColumnStretch(0, 1)
+        fields.setColumnStretch(1, 1)
+        options = [(key, caption) for key, caption, _ in qdeck_windows.KEY_BLOCK_ITEMS]
+        options.append(("block_on_start", "启动时启用"))
+        for index, (key, caption) in enumerate(options):
+            fields.addWidget(self.config_switch("keys", key, caption), index // 2, index % 2)
+        box.addLayout(fields)
         row(box, button("启用 / 停用", self.toggle_keyblock))
         return frame
 
-    def add_peripheral_controls(self, strip, key, title, change, settings_page):
+    def add_peripheral_controls(self, grid, index, key, title, change, settings_page):
         simulated = self.options.sim or self.options.benchmark
         toggle = PeripheralControl(key, f"{title}开关")
         toggle.clicked.connect(change)
         toggle.setEnabled(False)
-        toggle.set_state(None, False, "模拟运行" if simulated else "正在检测…")
+        if simulated:
+            toggle.set_state(key == "camera", False, "模拟 · 已开启" if key == "camera" else "模拟 · 已关闭")
+        else:
+            toggle.set_state(None, False, "正在检测…")
 
         def open_settings():
             try:
@@ -2173,13 +2358,12 @@ class Window(QWidget):
         settings = PeripheralControl(key, f"打开 Windows {title}设置", settings=True)
         settings.clicked.connect(open_settings)
         settings.setEnabled(not simulated)
-        for control in (toggle, settings):
-            if strip.count():
-                line = QFrame()
-                line.setProperty("peripheralDivider", True)
-                line.setFixedWidth(1)
-                strip.addWidget(line)
-            strip.addWidget(control, 1)
+        column = index * 4
+        grid.addWidget(label(title), 0, column, 1, 3, Qt.AlignmentFlag.AlignCenter)
+        grid.addWidget(toggle, 1, column)
+        grid.addWidget(settings, 1, column + 2)
+        grid.setColumnStretch(column, 1)
+        grid.setColumnStretch(column + 2, 1)
         self.peripheral_controls[key] = toggle
 
     def refresh_peripherals(self, *, force=False):
@@ -2363,7 +2547,7 @@ class Window(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(SECTION_GAP)
         frame, box = card("QDeck 开机自启")
         layout.addWidget(frame)
         self.startup_state = label("正在读取…", "muted")
@@ -2546,7 +2730,7 @@ class Window(QWidget):
             self.feedback.setText(f"已清理 {removed} 个日志" if removed else "没有可清理的日志")
 
     def memory_settings(self):
-        frame, box = card("QDeck 进程占用")
+        frame, box = card("QDeck 与采样进程合计")
         self.process_memory = label("", "muted")
         box.addWidget(self.process_memory)
         self.refresh_process_memory()
@@ -2656,10 +2840,10 @@ class Window(QWidget):
         page, main = scroll_page()
         main.addWidget(label("使用说明", "title"))
         for title, description in (
-            ("风扇调度", "只读监控保留本机调度。跟随曲线按当前模式调节风扇。"),
-            ("编辑曲线", "切到自定义模式后，拖动控制点。点击空白处加点，右键删除。"),
-            ("历史监控", "点击时间范围查看曲线。导出的 CSV 包含本次运行采样。"),
-            ("EC 故障", "控制失败时，到设置的「数据与诊断」查看日志或导出报告。"),
+            ("风扇调度", "「设置 → 控制模式」可切换只读监控和跟随曲线。支持情况以设备详情为准。"),
+            ("曲线编辑", "在「风扇 → 自定义模式」拖动控制点。单击空白处添加，右键删除。"),
+            ("历史采样", "「历史」显示所选时段的温度范围和风扇百分比。CSV 导出本次运行保留的样本。"),
+            ("EC 事件", "「概览 → EC 诊断 → 温控回放」可查看 ACPI 事件前后各 15 秒内的采样。"),
         ):
             frame, box = card(title)
             box.addWidget(label(description, "muted"))
@@ -2712,20 +2896,7 @@ def benchmark(window, report):
     timer.start()
 
 
-def arguments(argv):
-    parser = argparse.ArgumentParser(description=f"QDeck {APP_VERSION}")
-    parser.add_argument("--sim", action="store_true")
-    parser.add_argument("--dry-run", "--dryrun", action="store_true")
-    parser.add_argument("--no-elevate", action="store_true")
-    parser.add_argument("--tray", "--startup", action="store_true")
-    parser.add_argument("--benchmark", action="store_true")
-    parser.add_argument("--config", type=Path)
-    parser.add_argument("--memory-report", type=Path)
-    parser.add_argument("--cpu-pl1-worker", nargs=3, help=argparse.SUPPRESS)
-    return parser.parse_args(argv)
-
-
-def main(argv=None):
+def main(argv=None, startup=None):
     options = arguments(argv)
     if options.cpu_pl1_worker:
         watts, seconds, directory = options.cpu_pl1_worker
@@ -2734,6 +2905,8 @@ def main(argv=None):
         return qdeck_cpu_pl1_test.run_worker(int(watts), int(seconds), Path(directory))
     if options.benchmark and options.config is None:
         raise SystemExit("--benchmark requires --config")
+    if options.benchmark:
+        options.sim = True
     if options.memory_report and not options.benchmark:
         raise SystemExit("--memory-report requires --benchmark")
     options.dry_run |= options.sim or options.no_elevate or options.benchmark
@@ -2742,35 +2915,40 @@ def main(argv=None):
     if not options.dry_run and not qdeck_windows.is_admin():
         qdeck_windows.elevate_and_exit()
         options.dry_run = True
-    app = QApplication([sys.argv[0]])
+    # Avoid DirectWrite scanning the installed CJK fallback fonts for mixed
+    # Chinese and monospace labels. Respect custom Qt platform selections.
+    qt_args = [sys.argv[0]]
+    if sys.platform == "win32" and os.environ.get("QT_QPA_PLATFORM", "windows") == "windows":
+        qt_args.extend(["-platform", "windows:fontengine=gdi"])
+    app = QApplication(qt_args)
+    app.setFont(QFont(UI_FONT, 9))
     app.setStyle("Fusion")
     QPixmapCache.setCacheLimit(128)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("QDeck")
     app.setApplicationVersion(APP_VERSION)
-    if not options.benchmark and not options.sim and not qdeck_windows.acquire_single_instance():
+    if startup is None and not options.sim and not qdeck_windows.acquire_single_instance():
         qdeck_windows.signal_existing_instance()
         return 0
-    profile = qdeck_hardware.device_profile()
-    cfg = qdeck_config.ConfigStore(str(options.config) if options.config else qdeck_data.config_path(),
-                                 default_poll_ms=profile.default_poll_ms,
-                                 reset_legacy_follow=profile.register_firmware_identity is not None)
-    if options.dry_run:
-        cfg.data["control"]["dry_run"] = True
-        cfg.data["control"]["read_ec_in_readonly"] = False
+    if startup is None and not options.sim:
+        qdeck_hardware.identify_machine()
+    cfg = startup.cfg if startup else qdeck_tray.load_config(options)[0]
     imported = cfg.get("ui", "font_file", default="")
     if imported and Path(imported).name == imported:
         directory = qdeck_data.active_fonts_dir(cfg.get("font_dir"), create=False)
         QFontDatabase.addApplicationFont(str(Path(directory, imported)))
-    window = Window(cfg, options)
+    window = Window(cfg, options, startup)
     stopped = threading.Event()
     if not options.benchmark and not options.sim:
         threading.Thread(target=qdeck_windows.wait_show_requests, args=(window.activation.emit, stopped.is_set),
                          daemon=True, name="instance-notifier").start()
-    if not options.tray or not window.tray:
+    action = startup.action if startup and startup.worker else None
+    if not options.tray or not window.tray or action == "show":
         window.show()
     else:
         window.minimize_to_tray()
+        if action == "menu":
+            QTimer.singleShot(0, window, lambda: window.tray.contextMenu().popup(QCursor.pos()))
     if options.memory_report:
         benchmark(window, options.memory_report)
     app.aboutToQuit.connect(stopped.set)
@@ -2778,4 +2956,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(startup=_startup))

@@ -33,6 +33,7 @@ class FanControlUiTests(unittest.TestCase):
         self.window.light_panel = None
         self.window.quitting = False
         self.window.fan_restore_pending = False
+        self.window.graphics_pending = False
         self.window.fan_restore_confirmed = True
         self.window.status = QLabel()
         self.window.timestamp = QLabel()

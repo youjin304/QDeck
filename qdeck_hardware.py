@@ -6,12 +6,15 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 from qdeck_data import Log, find_asset
+from qdeck_demo_display import demo_vga_generation
+from qdeck_oem_profile import OemCapabilities, capabilities, installed_brand
 from qdeck_ec_trace import ec_activity
 from qdeck_power import battery_status
+from qdeck_sampling import Sample, sampler
 
 
 @lru_cache(maxsize=1)
@@ -50,6 +53,27 @@ QUANTA_CHASSIS_BY_BOARD = {
     "NLY": "广达 NLY",
 }
 
+NL5_SKUS = frozenset({0x33, 0x35})
+PLACEHOLDER_BOARDS = {"", "TYPE2PROJECTNAME", "DEFAULT STRING", "TO BE FILLED BY O.E.M."}
+
+
+def _nl5_retail_alias(manufacturer, model, board):
+    model = "".join(model.upper().split())
+    board_alias = "".join(board.split())
+    for vendor_pattern, model_pattern in (
+        (r"\bCOLORFUL\b|七彩虹", r"(?:COLORFUL|七彩虹)?(?:隐星)?G16PRO(?:25)?"),
+        (r"\bHASEE\b|神舟", r"(?:HASEE|神舟)?(?:战神)?T10PRO"),
+    ):
+        if (re.search(vendor_pattern, manufacturer, re.IGNORECASE)
+                and re.fullmatch(model_pattern, model)
+                and (board in PLACEHOLDER_BOARDS or re.fullmatch(model_pattern, board_alias))):
+            return True
+    return False
+
+
+def demo_display_flow(native):
+    return demo_vga_generation(getattr(native, "native_sku", None)) == "new"
+
 
 @dataclass(frozen=True)
 class DeviceProfile:
@@ -64,10 +88,15 @@ class DeviceProfile:
     light_zones: tuple[tuple[int, str], ...] = ()
     probe_firmware_identity: bool = False
     register_firmware_identity: tuple[int, int] | None = None
+    oem: OemCapabilities | None = None
 
     @property
     def uses_native_wmi(self) -> bool:
         return bool(self.native_skus) or self.probe_firmware_identity
+
+    @property
+    def identity_only(self) -> bool:
+        return self.probe_firmware_identity and self.firmware_reads == {GmWmiSensors.CODE_SUPPORT}
 
     @property
     def has_fan_control(self) -> bool:
@@ -84,11 +113,18 @@ class DeviceProfile:
     def chassis_match(self, model: str, native=None, *, manufacturer="") -> tuple[str, str]:
         """Return the chassis label and the evidence used to select it."""
         model = "".join(model.upper().split())
+        sku, protocol = firmware_identity_text(native)
+        firmware_evidence = f"固件 SKU {sku}、协议 {protocol}" if sku and protocol else ""
+        if self.oem:
+            info = self.oem
+            return f"广达 {info.family}", (
+                f"SKU 0x{info.sku:02X} · 协议 0x{info.protocol:04X} · {info.fans} 风扇"
+                + (" · Casper" if info.brand == "casper" else ""))
         board_family = QUANTA_CHASSIS_BY_BOARD.get(self.board)
         if board_family:
-            return board_family, f"SMBIOS 主板型号 {self.board}"
-        board_is_placeholder = self.board in {"", "TYPE2PROJECTNAME", "DEFAULT STRING", "TO BE FILLED BY O.E.M."}
-        if model == "QNLXS" and board_is_placeholder:
+            reason = f"SMBIOS 主板型号 {self.board}"
+            return board_family, f"{reason} · {firmware_evidence}" if firmware_evidence else reason
+        if model == "QNLXS" and self.board in PLACEHOLDER_BOARDS:
             identity = (native.native_sku, native.native_protocol) if native else None
             if self.register_firmware_identity is not None and identity == self.register_firmware_identity:
                 return QUANTA_CHASSIS_BY_BOARD["NLXB"], "QNLXS 搭配 SP122、EC 5.27，且固件回报 SKU 0x30 和协议 0x010D"
@@ -98,26 +134,27 @@ class DeviceProfile:
                 return "", "已识别 QNLXS，等待固件 SKU 和协议回帧"
             return "", "QNLXS 固件回帧与已登记组合不符"
 
-        # OEMs sometimes repeat the retail name in both SMBIOS fields.
-        board = "".join(self.board.split())
-        for vendor_pattern, model_pattern in (
-            (r"\bCOLORFUL\b|七彩虹", r"(?:COLORFUL|七彩虹)?(?:隐星)?G16PRO(?:25)?"),
-            (r"\bHASEE\b|神舟", r"(?:HASEE|神舟)?(?:战神)?T10PRO"),
-        ):
-            if (re.search(vendor_pattern, manufacturer, re.IGNORECASE)
-                    and re.fullmatch(model_pattern, model)
-                    and (board_is_placeholder or re.fullmatch(model_pattern, board))):
-                return "广达 NL5（按机型匹配）", "SMBIOS 厂商与商品型号吻合，待真机固件核对"
+        if _nl5_retail_alias(manufacturer, model, self.board):
+            if (firmware_evidence and native.native_sku in NL5_SKUS
+                    and native.native_protocol >= 0x0200):
+                return "广达 NL5", f"SMBIOS 厂商与商品型号吻合 · {firmware_evidence}"
+            if firmware_evidence:
+                return "", f"SMBIOS 指向 NL5，{firmware_evidence}未命中已验证的 NL5 组合"
+            return "广达 NL5（按机型匹配）", "SMBIOS 厂商与商品型号吻合，待真机固件核对"
         return "", "主板型号和厂商 / 商品型号未命中已登记组合"
 
     @property
     def status(self) -> str:
+        if self.oem and not self.fan_register_control:
+            return "原厂自定义风扇 · 启动时核对固件" if self.oem.custom_fan else "固件监控 · 风扇由本机调度"
         if self.fan_register_control:
             if self.register_firmware_identity:
                 return "双风扇寄存器档案 · 启动时核对固件"
             return "已匹配双风扇控制档案 · 键盘灯固件操作已禁用"
         if self.native_skus:
             return "原生 WMI 测试档案"
+        if self.identity_only:
+            return "读取固件身份 · 使用 Windows 监控"
         if self.probe_firmware_identity:
             return "仅监控 · 风扇由固件调度"
         if self.firmware_reads:
@@ -148,32 +185,85 @@ def match_device_profile(vendor, model, board, bios, ec) -> DeviceProfile:
         if bios == "TP122" and ec == "5.27":
             return _nlx_fan_profile("雷神 911X · NLXB", board)
         return DeviceProfile("雷神 911X · NLXB", board)
-    if vendor in {"THUNDEROBOT", "雷神"}:
-        keyboard = ((3, "键盘左区"), (4, "键盘中区"), (5, "键盘右区"))
-        if board == "NLZD" and model in {"ZERO", "ZERO 2023", "ZERO 2024"}:
-            if bios == "TP186" and re.fullmatch(r"\d+\.\d+", ec):
-                return DeviceProfile("雷神 ZERO · NLZD", board, default_poll_ms=4000,
-                                     firmware_reads=reads, firmware_writes=frozenset({gm.CODE_LED}),
-                                     native_skus=frozenset({0x32}),
-                                     light_zones=keyboard + ((7, "尾灯"), (8, "Logo 灯")))
-            return DeviceProfile("雷神 ZERO · NLZD", board)
-        if board == "NL5" and model.replace(" ", "") in {"猎刃16", "雷神猎刃16", "LEISHEN16", "R16"}:
-            if re.fullmatch(r"TP\d+", bios) and re.fullmatch(r"\d+\.\d+", ec):
-                return DeviceProfile("雷神 猎刃 16 · NL5", board, default_poll_ms=4000,
-                                     firmware_reads=reads | {gm.CODE_SYSTMP, gm.CODE_FAN_OWNER},
-                                     firmware_writes=frozenset({gm.CODE_FAN, gm.CODE_FAN_OWNER, gm.CODE_LED}),
-                                     native_skus=frozenset({0x33, 0x35}), fan_count=3,
-                                     light_zones=keyboard + ((8, "Logo 灯"),))
-            return DeviceProfile("雷神 猎刃 16 · NL5", board)
+    if board in {"NLXB", "NL5", "NLZD"} or _nl5_retail_alias(vendor, model, board):
+        return DeviceProfile(f"广达 {board}" if board in QUANTA_CHASSIS_BY_BOARD else "广达 NL5 候选",
+                             board, firmware_reads=frozenset({gm.CODE_SUPPORT}),
+                             probe_firmware_identity=True)
     if board in QUANTA_CHASSIS_BY_BOARD:
         return DeviceProfile(f"广达 {board}", board)
     return DeviceProfile("未匹配档案", board)
 
 
+def firmware_profile(base, sku, protocol, brand):
+    """Resolve capabilities separately from the legacy register wiring."""
+    info = capabilities(sku, protocol, brand)
+    gm = GmWmiSensors
+    if info is None:
+        return DeviceProfile("未识别固件", base.board)
+    if (base.fan_register_control and not info.custom_fan and brand != "casper"
+            and sku in (0x30, 0x31) and protocol == 0x010D
+            and base.register_firmware_identity in (None, (sku, protocol))):
+        return replace(base, oem=info, probe_firmware_identity=True, native_skus=frozenset({sku}))
+
+    # Explicitly exclude the NLXB / QNLXS keyboard bus even if firmware
+    # advertises a backlit keyboard. This chassis has a known input failure.
+    zones = () if base.board == "NLXB" or base.fan_register_control or "QNLXS" in base.name else info.zones
+    reads = {gm.CODE_SUPPORT, gm.CODE_TEMP}
+    writes = set()
+    if info.custom_fan:
+        reads.add(gm.CODE_FAN_OWNER)
+        writes.update((gm.CODE_FAN_OWNER, gm.CODE_FAN))
+    if info.fans == 3:
+        reads.add(gm.CODE_SYSTMP)
+    if protocol >= 0x0106:
+        reads.add(gm.CODE_MODE)
+        writes.add(gm.CODE_MODE)
+    if zones:
+        writes.add(gm.CODE_LED)
+    return DeviceProfile(f"广达 {info.family} · SKU 0x{sku:02X}", base.board, 4000,
+                         frozenset(reads), frozenset(writes), native_skus=frozenset({sku}),
+                         fan_count=info.fans, light_zones=zones, probe_firmware_identity=True, oem=info)
+
+
 @lru_cache(maxsize=1)
-def device_profile() -> DeviceProfile:
+def _smbios_profile():
     firmware = smbios_bios_ec()
     return match_device_profile(*system_identity(), firmware.get("version"), firmware.get("ec"))
+
+
+_session_profile = None
+
+
+def device_profile() -> DeviceProfile:
+    return _session_profile or _smbios_profile()
+
+
+def identify_machine():
+    """Called once, after obtaining the instance lock and before starting the tray or Qt monitor."""
+    global _session_profile
+    if _session_profile is not None:
+        return _session_profile
+    base = _smbios_profile()
+    from qdeck_sampling import close_sampler
+    gm = GmWmiSensors
+    probe = DeviceProfile("固件识别", base.board, firmware_reads=frozenset({gm.CODE_SUPPORT}),
+                          probe_firmware_identity=True)
+    # The first host can only query 513 on the exact RW_GMWMI instance.
+    # The session host must independently reproduce both values before use.
+    try:
+        sensor = gm(probe)
+        frame = sensor._smi(gm.CODE_SUPPORT) if sensor.available else None
+        if sensor._native_reply(gm.CODE_SUPPORT, frame):
+            _session_profile = firmware_profile(base, gm._u32(frame, 4),
+                                                int.from_bytes(frame[:2], "little"), installed_brand(*system_identity()[:2]))
+        else:
+            _session_profile = DeviceProfile("系统监控", base.board)
+    except (OSError, ValueError, RuntimeError, ImportError):
+        Log.exception("固件身份识别")
+        _session_profile = DeviceProfile("系统监控", base.board)
+    finally:
+        close_sampler()
+    return _session_profile
 
 
 def diagnostic_hardware():
@@ -285,10 +375,14 @@ def smbios_bios_ec() -> dict:
         return {}
 
 
-# 4. 传感器：LibreHardwareMonitor（懒加载，Computer 只 Open 一次）
+
+
 class NullSensors:
     name = "无传感器"
     available = False
+
+    def read_frame(self):
+        return Sample()
 
     def read(self):
         return None, None
@@ -298,206 +392,41 @@ class NullSensors:
 
 
 class LHMSensors:
-    """复用同一个 Computer 实例：原版每 2 秒重建一次，是主要的 CPU 浪费点。"""
-
     name = "LibreHardwareMonitor"
+    available = True
 
     def __init__(self, dll_path: str, *, read_motherboard=True):
-        import clr  # pythonnet；只有这里才需要
-        clr.AddReference(dll_path)
-        from LibreHardwareMonitor import Hardware  # noqa: N813
-        self._H = Hardware
-        self.computer = Hardware.Computer()
-        self.computer.IsCpuEnabled = True
-        self.computer.IsGpuEnabled = True
-        try:
-            # ★ 只开主板和存储 ★
-            # 千万**别开 IsControllerEnabled** —— 那一类里挂着
-            # AquaComputer 的 USB 水冷控制盒，它的构造函数要用 HidSharp.dll，
-            # 而本程序根本没带那个文件，于是 Computer.Open() 直接抛：
-            #   FileNotFoundException: 未能加载文件或程序集 "HidSharp"
-            # 结果就是**所有传感器全废**（温度一个都读不到）。
-            # 笔记本也不需要水冷控制盒，所以这一类直接不开。
-            for _flag, enabled in (("IsMotherboardEnabled", read_motherboard), ("IsStorageEnabled", True)):
-                try:
-                    setattr(self.computer, _flag, enabled)
-                except Exception:
-                    pass              # 老版本 LHM 没这个开关，忽略
-        except Exception:
-            pass
-        # Open() 一定要兜住：只要某类硬件缺依赖，整个传感器就起不来了。
-        # 宁可少几项温度，也不能一个都没有。
-        try:
-            self.computer.Open()
-        except Exception:
-            Log.exception("sensors/LHM Open")
-            try:
-                self.computer.IsMotherboardEnabled = False
-                self.computer.IsStorageEnabled = False
-                self.computer.Open()
-            except Exception:
-                Log.exception("sensors/LHM Open 回退也失败")
-        self.available = True
-        self._cache = (None, None)
-        #: 主板 / 蓝桥 / 硬盘温度（有就放，没有就不放键）。
-        #: 单独用字典带着走，不动 read() 的 (cpu, gpu) 二元组签名 ——
-        #: read() 有好几处调用点，改返回值会波及一大片。
-        self._extra = {}
+        self.monitor = sampler(device_profile())
+        self.monitor.request("open board" if read_motherboard else "open storage")
+        self.extra = {}
 
-    @property
-    def extra(self):
-        """最近一次读到的附加温度：{"mb":…, "sb":…, "ssd":…}。"""
-        return dict(self._extra)
+    def read_frame(self):
+        frame = self.monitor.thermal("lhm")
+        self.extra = {key: value for key, value in (
+            ("mb", frame.Board), ("sb", frame.Bridge), ("ssd", frame.Ssd)) if value is not None}
+        return frame
 
     def read(self):
-        """返回 (cpu_temp, gpu_temp)，读不到就是 None。异常不会往上抛。"""
-        try:
-            cpu = gpu = None
-            for hw in self.computer.Hardware:
-                try:
-                    hw.Update()
-                except Exception:
-                    continue
-                htype = str(hw.HardwareType).lower()
-                if htype.startswith("cpu"):
-                    cpu = self._pick_cpu(hw) or cpu
-                elif htype.startswith(("gpunvidia", "gpuamd", "gpuati", "gpuintel")):
-                    gpu = self._pick_gpu(hw) or gpu
-                elif htype.startswith("motherboard"):
-                    # 主板：SuperIO 挂在它的 SubHardware 下面，
-                    # System / Chipset 就是主板温度和蓝桥温度。
-                    try:
-                        self._extra.update(self._pick_board(hw))
-                    except Exception:
-                        pass
-                elif htype.startswith("storage"):
-                    try:
-                        t = self._pick_storage(hw)
-                        if t is not None:
-                            self._extra["ssd"] = t
-                    except Exception:
-                        pass
-                elif htype.startswith("controller"):
-                    try:
-                        self._extra.update(self._pick_board(hw))
-                    except Exception:
-                        pass
-            self._cache = (cpu, gpu)
-            return self._cache
-        except Exception:
-            Log.exception("sensors.read")
-            return self._cache
-
-    @staticmethod
-    def _temps(hw):
-        out = []
-        for s in hw.Sensors:
-            try:
-                if str(s.SensorType).lower().startswith("temperature") and s.Value is not None:
-                    out.append((str(s.Name), float(s.Value)))
-            except Exception:
-                continue
-        return out
-
-    def _pick_cpu(self, hw):
-        temps = self._temps(hw)
-        if not temps:
-            return None
-        # 优先级：Package → Tctl/Tdie → Core Average → 核心最高值
-        for key in ("Package", "Tctl", "Tdie", "Core Average"):
-            for name, val in temps:
-                if key.lower() in name.lower():
-                    return val
-        cores = [v for n, v in temps if "core" in n.lower()]
-        return max(cores) if cores else temps[0][1]
-
-    def _pick_gpu(self, hw):
-        temps = self._temps(hw)
-        if not temps:
-            return None
-        for key in ("GPU Core", "Core", "Hot Spot", "GPU"):
-            for name, val in temps:
-                if key.lower() in name.lower():
-                    return val
-        return temps[0][1]
-
-    # ---------------- 主板 / 蓝桥 / 硬盘 ----------------
-    # 这几个是"有就显示、没有就不显示"，所以每个都单独返回、允许 None。
-    # 主板温度在 LHM 里藏在 **SubHardware**（SuperIO 芯片）下面 ——
-    # 只看 hw.Sensors 是拿不到的，必须往下钻一层。
-    @staticmethod
-    def _temps_deep(hw):
-        """递归取温度，包含 SubHardware（SuperIO 挂在主板下面）。"""
-        out = []
-        stack = [hw]
-        guard = 0
-        while stack and guard < 64:
-            guard += 1
-            h = stack.pop()
-            try:
-                for s in h.Sensors:
-                    try:
-                        if (str(s.SensorType).lower().startswith("temperature")
-                                and s.Value is not None):
-                            out.append((str(s.Name), float(s.Value)))
-                    except Exception:
-                        continue
-            except Exception:
-                pass
-            try:
-                for sub in h.SubHardware:
-                    stack.append(sub)
-            except Exception:
-                pass
-        return out
-
-    def _pick_board(self, hw):
-        """返回 {"mb": 主板温度, "sb": 蓝桥/芯片组温度}，没有就不放键。"""
-        res = {}
-        vals = []
-        for name, val in self._temps_deep(hw):
-            nl = name.lower()
-            vals.append(val)
-            if "chipset" in nl or "pch" in nl or "南桥" in name:
-                res.setdefault("sb", val)
-            elif ("system" in nl or "mainboard" in nl or "motherboard" in nl
-                  or "board" in nl):
-                res.setdefault("mb", val)
-        # 只认到 temperature 传感器但名字不匹配时：给个"主板"兜底，
-        # 但**不猜蓝桥** —— 猜错会把 CPU 进风温度当芯片组温度显示。
-        if "mb" not in res and vals:
-            res["mb"] = max(vals)
-        return res
-
-    def _pick_storage(self, hw):
-        """硬盘温度：一块盘可能有多个 sensor，取最高的那个。"""
-        vals = [v for _, v in self._temps_deep(hw)]
-        return max(vals) if vals else None
+        frame = self.read_frame()
+        return frame.Cpu, frame.Gpu
 
     def close(self):
-        try:
-            self.computer.Close()
-        except Exception:
-            pass
+        self.monitor.request("close")
 
 
 class SimSensors:
-    """模拟数据：用来验证界面/曲线/记忆功能，完全不碰 EC 和硬件。"""
-
     name = "模拟数据"
     available = True
 
     def __init__(self):
-        import math
-        self._math = math
-        self.t = 0.0
+        self.simulator = sampler()
+
+    def read_frame(self):
+        return self.simulator.thermal("simulate")
 
     def read(self):
-        self.t += 0.4
-        m = self._math
-        cpu = 46 + 26 * m.sin(self.t / 7.0) + 4 * m.sin(self.t / 1.3)
-        gpu = 44 + 24 * m.sin(self.t / 9.0 + 1.2) + 3 * m.sin(self.t / 1.7)
-        return round(cpu, 1), round(gpu, 1)
+        frame = self.read_frame()
+        return frame.Cpu, frame.Gpu
 
     def close(self):
         pass
@@ -514,6 +443,8 @@ class GmWmiSensors:
     CODE_TEMP = 512          # GetHardwareInformation()：a2=CPU温度 a3=GPU温度
     CODE_LED = 256           # 键盘灯命令，911X 上实测会影响键盘输入
     CODE_SUPPORT = 513       # GetSupportStatus()：a0>=262 才支持新模式协议
+    # These nominal GET commands can change CMOS or EC state on legacy firmware.
+    DISPLAY_COMMANDS = frozenset({0x0202, 0x0203})
     CODE_SYSTMP = 519        # GetHardwareInformation2()：a2=系统温度
     CODE_FAN = 517           # 911X 上没有可用的固件风扇写入分支
     CODE_FAN_OWNER = 518
@@ -521,9 +452,8 @@ class GmWmiSensors:
     NATIVE_INSTANCE = r"ACPI\PNP0C14\0x1_0"
 
     def __init__(self, profile=None, *, io_lock=None):
-        self._scope = None
-        self._query = None
-        self._last = (None,) * 6
+        self._reader = None
+        self._last = None
         self.profile = profile if profile is not None else device_profile()
         self._lock = io_lock if io_lock is not None else threading.RLock()
         self._last_exchange = 0.0
@@ -535,65 +465,14 @@ class GmWmiSensors:
         if not self.profile.firmware_reads:
             return
         try:
-            import clr                      # pythonnet；和 LHM 用的是同一套
-            clr.AddReference("System.Management")
-            from System import TimeSpan
-            from System.Management import (EnumerationOptions, ManagementObjectSearcher,
-                                           ManagementScope, PutOptions, SelectQuery)
-            self._searcher_cls = ManagementObjectSearcher
-            self._scope = ManagementScope("root\\wmi")
-            self._query = SelectQuery("RW_GMWMI")
-            self._enumeration = EnumerationOptions()
-            self._put_options = PutOptions()
-            self._enumeration.Timeout = self._put_options.Timeout = TimeSpan.FromSeconds(2)
-            initial = self._read_raw()
-            if initial is None:
-                return
-            if self.profile.uses_native_wmi:
-                initial[0].Dispose()
-            self.available = True
+            self._reader = sampler(self.profile)
+            self.available = self._reader.request("probe") == "ready"
         except Exception:
-            Log.write("[gmwmi] 不可用（这台机器没有这条通道或 pythonnet 不支持）")
-
-    # ---------- 底层：一次 固件通道 往返 ----------
-    def _read_raw(self):
-        native = self.profile.uses_native_wmi
-        try:
-            if native:
-                search = self._searcher_cls(self._scope, self._query, self._enumeration)
-                try:
-                    collection = search.Get()
-                    en = collection.GetEnumerator()
-                    try:
-                        while en.MoveNext():
-                            obj = en.Current
-                            accepted = False
-                            try:
-                                if str(obj["InstanceName"]).casefold() == self.NATIVE_INSTANCE.casefold():
-                                    buf = [int(x) for x in obj["BufferBytes"]]
-                                    accepted = len(buf) == 32
-                                    if accepted:
-                                        return obj, buf
-                            finally:
-                                if not accepted:
-                                    obj.Dispose()
-                    finally:
-                        en.Dispose()
-                        collection.Dispose()
-                    return None
-                finally:
-                    search.Dispose()
-            col = self._searcher_cls(self._scope, self._query).Get()
-            en = col.GetEnumerator()
-            if not en.MoveNext():
-                return None
-            return en.Current, [int(x) for x in en.Current["BufferBytes"]]
-        except Exception:
-            return None
+            Log.exception("固件传感器初始化")
 
     def _smi(self, code: int, a2=0, a3=0, a4=0, a5=0, a6=0, write=False):
         """调用固件命令。写入需要显式启用，且命中命令白名单。"""
-        if not self.available:
+        if not self.available or code in self.DISPLAY_COMMANDS:
             return None
         native = self.profile.uses_native_wmi
         allowed = (self._can_write(code, a2) if write else
@@ -602,7 +481,6 @@ class GmWmiSensors:
             Log.write(f"[gmwmi] 当前档案拒绝{'写入' if write else '读取'}命令 {code}")
             return None
         try:
-            from System import Array, Byte
             b = bytearray(32)
             b[0:2] = (self.SET if write else self.GET).to_bytes(2, "little")
             b[2:4] = code.to_bytes(2, "little")
@@ -616,24 +494,13 @@ class GmWmiSensors:
                 if native:
                     gap = 0.2 if write or self._last_write else 0.05
                     time.sleep(max(0, gap - (time.monotonic() - self._last_exchange)))
-                obj, _buf = self._read_raw() or (None, None)
-                if obj is None:
-                    operation.result = "未获得 WMI 对象"
-                    return None
                 try:
-                    obj.SetPropertyValue("BufferBytes", Array[Byte](list(b)))
-                    if native:
-                        obj.Put(self._put_options)
-                    else:
-                        obj.Put()
-                    response, buf = self._read_raw() or (None, None)
-                    if native and response is not None:
-                        response.Dispose()
+                    self._reader = sampler(self.profile)
+                    buf = self._reader.exchange(b)
                 finally:
                     if native:
                         self._last_exchange = time.monotonic()
                         self._last_write = write
-                        obj.Dispose()
                 operation.result = "收到响应" if buf is not None else "无响应数据"
             return buf
         except Exception:
@@ -646,6 +513,8 @@ class GmWmiSensors:
             return False
         if not self.profile.uses_native_wmi:
             return True
+        if self.profile.oem:
+            return self.native_verified
         identity = self.profile.register_firmware_identity
         return (self.native_verified and identity is not None
                 and (self.native_sku, self.native_protocol) == identity)
@@ -722,7 +591,11 @@ class GmWmiSensors:
         self._identity_prefix = None
         if not self.available:
             return False, "未找到档案要求的 RW_GMWMI 实例"
-        frame = self._native_frame(self.CODE_SUPPORT, 8)
+        frame = self._smi(self.CODE_SUPPORT) if self.profile.oem else self._native_frame(self.CODE_SUPPORT, 8)
+        if self.profile.oem and (not self._native_reply(self.CODE_SUPPORT, frame)
+                or self._u32(frame, 4) != self.profile.oem.sku
+                or int.from_bytes(frame[:2], "little") != self.profile.oem.protocol):
+            return False, "固件身份复核失败，仅使用系统监控"
         if frame is None:
             return False, "未取得稳定的固件身份回帧"
         sku = self._u32(frame, 4)
@@ -736,6 +609,8 @@ class GmWmiSensors:
             self.native_protocol = protocol
         if self.profile.native_skus and sku not in self.profile.native_skus:
             return False, f"固件 SKU 0x{sku:02X}，未通过此机型的档案校验"
+        if self.profile.identity_only:
+            return False, f"已读取固件身份 · SKU 0x{sku:02X}，使用 Windows 监控"
         if any(temp is None for temp in self.read_all()[:2]):
             return False, "已读取固件身份，固件温度自检失败"
         self.native_verified = True
@@ -767,40 +642,32 @@ class GmWmiSensors:
         return group == self.SET and int.from_bytes(bytes(frame[2:4]), "little") == code
 
     # ---------- 对外 ----------
-    def read_all(self):
-        """返回温度与转速。原生风扇控制只接受当前帧。"""
+    def read_frame(self):
         buf = self._smi(self.CODE_TEMP)
         native = self.profile.uses_native_wmi
         if native and not self._native_reply(
                 self.CODE_TEMP, buf, require_echo=not self.profile.probe_firmware_identity):
-            return (None,) * 6
+            return Sample()
         if not buf or len(buf) < 24:
-            return self._last
+            return Sample()
         if self._identity_prefix is not None and buf[:20] == self._identity_prefix:
-            return (None,) * 6
-        cpu = self._u32(buf, 4) or None
-        gpu = self._u32(buf, 8) or None
-        f1 = self._u32(buf, 12) or None
-        f2 = self._u32(buf, 16) or None
-        f3 = None
+            return Sample()
+        system = None
         if self.native_verified and self.profile.fan_count == 3:
             system = self._smi(self.CODE_SYSTMP)
-            if self._native_reply(self.CODE_SYSTMP, system, require_echo=True):
-                f3 = self._u32(system, 8) & 0xFFFF
-        # 越界就当成读失败，别把垃圾当温度喂给曲线
-        if cpu is not None and not (0 < cpu < 150):
-            cpu = None
-        if gpu is not None and not (0 < gpu < 150):
-            gpu = None
-        f1 = f1 if f1 and 0 < f1 < 20000 else None
-        f2 = f2 if f2 and 0 < f2 < 20000 else None
-        f3 = f3 if f3 is not None and 0 <= f3 < 20000 else None
-        sample = cpu, gpu, f1, f2, f3, None
-        if native:
-            return sample
-        if cpu is not None or gpu is not None:
-            self._last = sample
-        return self._last
+            if not self._native_reply(self.CODE_SYSTMP, system, require_echo=True):
+                system = None
+        reader = getattr(self, "_reader", None) or sampler()
+        return reader.decode(buf, system)
+
+    def read_all(self):
+        frame = self.read_frame()
+        values = frame.Cpu, frame.Gpu, frame.CpuFan, frame.GpuFan, frame.SystemFan, None
+        if not self.profile.uses_native_wmi:
+            if frame.Cpu is None and frame.Gpu is None:
+                return self._last or values
+            self._last = values
+        return values
 
     def read(self):
         """和 LHMSensors 同一个接口：返回 (cpu温度, gpu温度)。"""
@@ -833,21 +700,24 @@ class SensorsProxy:
     def read(self):
         return self.read_sample()[0]
 
-    def read_sample(self):
-        fans = (None, None, None)
-        cpu = gpu = None
+    def read_frame(self):
+        self.firmware_temperatures_ready = False
         if self.primary is not None and self.primary.available:
-            snapshot = self.primary.read_all()
-            cpu, gpu = snapshot[:2]
-            fans = (snapshot + fans)[2:5]
-        self.firmware_temperatures_ready = cpu is not None and gpu is not None
-        if self.firmware_temperatures_ready:
-            return (cpu, gpu), fans
+            frame = self.primary.read_frame()
+            self.firmware_temperatures_ready = frame.FirmwareReady
+            if self.firmware_temperatures_ready:
+                return frame
+        else:
+            frame = Sample()
         if self._fallback_factory is not None:
             self.fallback = self._fallback_factory()
             self._fallback_factory = None
-        backup_cpu, backup_gpu = self.fallback.read()
-        return (backup_cpu if cpu is None else cpu, backup_gpu if gpu is None else gpu), fans
+        frame.fill_missing(self.fallback.read_frame())
+        return frame
+
+    def read_sample(self):
+        frame = self.read_frame()
+        return (frame.Cpu, frame.Gpu), (frame.CpuFan, frame.GpuFan, frame.SystemFan)
 
     def read_fans(self):
         """风扇转速。返回 (风扇1, 风扇2, 风扇3) —— 第三个读不到就是 None。
@@ -884,7 +754,7 @@ class SensorsProxy:
                 pass
 
 
-# 4.6 GPU 频率 / 功耗 —— 直调 NVML，不加载 .NET
+# 4.6 GPU 频率 / 功耗
 #: NVML 返回码：0 = 成功，其余都不是
 NVML_SUCCESS = 0
 #: 时钟类型（nvmlClockType_t）
@@ -951,26 +821,10 @@ def acpi_thermal_zone_c(min_interval_s: float = 300.0):
     previous, cached = _ACPI_TZ_CACHE
     if previous is not None and time.monotonic() - previous < min_interval_s:
         return cached
-    val = None
-    # ★ 走已经加载好的 .NET（pythonnet），不起任何子进程 ★
-    # GmWmiSensors 为了读固件通道已经 import clr 了，这里复用同一个 CLR，
-    # 只多一条 WMI 查询（不进则退，失败就返回 None）。
-    # 比"每 30 秒起一个 powershell"好得多：不闪窗口、不产生进程、不吃
-    # CPU 尖峰，内存也只多几百 KB。
     try:
-        import clr                                   # noqa: F401
-        clr.AddReference("System.Management")
-        from System.Management import (ManagementObjectSearcher,
-                                       ManagementScope, SelectQuery)
-        scope = ManagementScope("root\\wmi")
-        q = SelectQuery("MSAcpi_ThermalZoneTemperature")
-        col = ManagementObjectSearcher(scope, q).Get()
-        enum = col.GetEnumerator()
-        if enum.MoveNext():
-            # CurrentTemperature 单位是 0.1K（开尔文×10）
-            k10 = float(enum.Current["CurrentTemperature"])
-            val = round(k10 / 10.0 - 273.15, 1)
-    except Exception:
+        value = sampler(device_profile()).request("zone")
+        val = float(value) if value else None
+    except (OSError, ValueError):
         val = None
     _ACPI_TZ_CACHE[:] = (time.monotonic(), val)
     return val
@@ -1277,560 +1131,64 @@ def battery_csv_pair():
     return battery["percent"], int(ac) if ac is not None else None
 
 
-class _NvmlUtilization(ctypes.Structure):
-    """nvmlUtilization_t —— GPU / 显存占用百分比。"""
-    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
-
-
 class NvmlGpu:
-    """NVIDIA 显卡的实时时钟、功耗、占用。
-
-    ★ 为什么不用 LHM ★
-    频率和功耗本来也能让 LibreHardwareMonitor 读，但那要把整个 .NET
-    运行时拉起来（约 +37 MB、启动多几百毫秒）。NVML 是 NVIDIA 显卡
-    驱动**自带的纯 C 接口**，ctypes 直接调即可 —— 零依赖、几十毫秒，
-    而且不额外占常驻内存。
-
-    ★ 只管 NVIDIA ★
-    AMD / Intel 核显走的是另外的接口（ADL / IGCL），本类不碰。
-    不是 NVIDIA 就 available=False，上层显示成「—」，不影响别的功能。
-
-    ★ 绝不抛异常 ★
-    这个类只提供"锦上添花"的数据。任何一步失败都退化成读不到，
-    不允许因为它把整个传感器链弄挂 —— 温度读不到会瞎控风扇。
-    """
+    name = "NVML"
 
     def __init__(self):
-        self.available = False
-        self.name = "NVML"
-        self._lib = None
-        self._dev = ctypes.c_void_p(None)
-        self._why = ""            # 读不到的原因，给日志和界面用
-        try:
-            self._load()
-        except Exception:
-            Log.exception("NvmlGpu/init")
+        self.available = sampler(device_profile()).request("gpu ready") == "ready"
 
-    def _load(self):
-        # nvml.dll 由 NVIDIA 驱动装在 System32，WinDLL 会自己找到。
-        # 没有 NVIDIA 卡 / 驱动未装时这里就抛 OSError —— 属于正常情况。
-        try:
-            lib = ctypes.WinDLL("nvml.dll")
-        except OSError as exc:
-            self._why = f"没有 nvml.dll（{exc.__class__.__name__}）"
-            return
-        self._lib = lib
-
-        # ★ 函数名有 v2 和非 v2 两代 ★
-        # 新驱动只导出 nvmlInit_v2 / nvmlDeviceGetHandleByIndex_v2，
-        # 老驱动只有不带后缀的。两个都试，谁在就用谁。
-        def bind(*names):
-            for n in names:
-                fn = getattr(lib, n, None)
-                if fn is not None:
-                    return fn
-            return None
-
-        init = bind("nvmlInit_v2", "nvmlInit")
-        if init is None:
-            self._why = "nvml.dll 里没有 nvmlInit"
-            return
-        rc = init()
-        if rc != NVML_SUCCESS:
-            self._why = f"nvmlInit 返回 {rc}"
-            return
-
-        get_count = bind("nvmlDeviceGetCount_v2", "nvmlDeviceGetCount")
-        get_handle = bind("nvmlDeviceGetHandleByIndex_v2",
-                          "nvmlDeviceGetHandleByIndex")
-        if get_handle is None:
-            self._why = "nvml.dll 里没有取设备句柄的函数"
-            return
-
-        try:
-            cnt = ctypes.c_uint(0)
-            if get_count is not None:
-                if get_count(ctypes.byref(cnt)) != NVML_SUCCESS or cnt.value <= 0:
-                    self._why = "NVML 报告 0 块显卡"
-                    return
-            dev = ctypes.c_void_p()
-            if get_handle(ctypes.c_uint(0), ctypes.byref(dev)) != NVML_SUCCESS:
-                self._why = "取不到 0 号显卡句柄"
-                return
-            self._dev = dev
-        except Exception:
-            Log.exception("NvmlGpu/handle")
-            self._why = "取句柄时异常"
-            return
-
-        # ---- 把要用的函数绑上签名 ----
-        # 不设 argtypes/restype 的话，64 位指针会被截成 32 位 —— 必崩。
-        def proto(name, argtypes, restype=ctypes.c_int):
-            fn = getattr(lib, name, None)
-            if fn is not None:
-                fn.argtypes = argtypes
-                fn.restype = restype
-            return fn
-
-        P = ctypes.c_void_p
-        self._f_clock = proto("nvmlDeviceGetClockInfo",
-                              [P, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)])
-        self._f_power = proto("nvmlDeviceGetPowerUsage",
-                              [P, ctypes.POINTER(ctypes.c_uint)])
-        self._f_limit = proto("nvmlDeviceGetEnforcedPowerLimit",
-                              [P, ctypes.POINTER(ctypes.c_uint)])
-        self._f_temp = proto("nvmlDeviceGetTemperature",
-                             [P, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)])
-        # ★ 显存占用：「已用 / 总」 ★
-        # 结构体和 _NvmlUtilization 一样由 NVML 定义，三个字段全是
-        # unsigned long long（单位：字节）。就地声明，只给这一个函数用 ——
-        # 这样不用去模块顶上另开一段，改动面最小。
-        # 同一个 nvml.dll、同一个设备句柄，多读一次是几微秒，不影响轮询。
-        class _NvmlMemory(ctypes.Structure):
-            _fields_ = [("total", ctypes.c_ulonglong),
-                        ("free", ctypes.c_ulonglong),
-                        ("used", ctypes.c_ulonglong)]
-        self._mem_cls = _NvmlMemory          # 留个引用，免得被回收
-        self._f_mem = proto("nvmlDeviceGetMemoryInfo",
-                            [P, ctypes.POINTER(_NvmlMemory)])
-        self._f_util = proto("nvmlDeviceGetUtilizationRates",
-                             [P, ctypes.POINTER(_NvmlUtilization)])
-        self.available = True
-        Log.write("[sensors] NVML 可用，GPU 频率/功耗走它（不加载 .NET）")
-
-    # ---------- 几个取数小工具 ----------
-    def _u32(self, fn, *args):
-        """调一个写单个 uint 的 NVML 函数，成功返回 int，否则 None。"""
-        if fn is None:
-            return None
-        try:
-            v = ctypes.c_uint(0)
-            if fn(self._dev, *args, ctypes.byref(v)) != NVML_SUCCESS:
-                return None
-            return int(v.value)
-        except Exception:
-            return None
-
-    # ---------- 对外接口（和别的传感器后端保持同一形状）----------
     def clocks(self):
-        """(核心 MHz, 显存 MHz)，读不到就是 None。"""
-        if not self.available:
-            return None, None
-        core = self._u32(self._f_clock, NVML_CLOCK_GRAPHICS)
-        mem = self._u32(self._f_clock, NVML_CLOCK_MEM)
-        return core, mem
+        frame = _system_sample()
+        return frame.GpuCoreMhz, frame.GpuMemoryMhz
 
     def power_usage(self):
-        """GPU 实时功耗，单位瓦。"""
-        if not self.available:
-            return None
-        mw = self._u32(self._f_power)
-        return round(mw / 1000.0, 1) if mw is not None else None
+        return _system_sample().GpuPower
 
     def power(self):
-        """(当前功耗 W, 功耗上限 W)，单位瓦，读不到就是 None。
-
-        NVML 给的是**毫瓦**，这里换算成瓦并保留一位小数。
-        """
-        if not self.available:
-            return None, None
-        watts = self.power_usage()
-        lim = self._u32(self._f_limit)
-        return watts, round(lim / 1000.0, 1) if lim is not None else None
+        limit = sampler(device_profile()).request("gpu limit")
+        return self.power_usage(), float(limit) if limit and limit != "-" else None
 
     def utilization(self):
-        """(GPU 占用 %, 显存占用 %)，读不到就是 None。"""
-        if not self.available or self._f_util is None:
-            return None, None
-        try:
-            u = _NvmlUtilization()
-            if self._f_util(self._dev, ctypes.byref(u)) != NVML_SUCCESS:
-                return None, None
-            return int(u.gpu), int(u.memory)
-        except Exception:
-            return None, None
+        frame = _system_sample()
+        return frame.GpuUsage, frame.GpuMemoryUsage
 
     def memory(self):
-        """(显存已用, 显存总量)，单位字节；读不到就是 (None, None)。
-
-        nvmlDeviceGetMemoryInfo 一次填三个 unsigned long long：
-        total / free / used。这里只要 used 和 total —— 百分比由界面自己算，
-        这一层不重复存一个能算出来的数。
-
-        注意：NVML 的 used 是「总量 - 空闲」，含驱动自己预留的那部分，
-        所以会比任务管理器里看到的略大一点。那是口径差别，不是读错。
-        """
-        if not self.available or self._f_mem is None:
-            return None, None
-        try:
-            m = self._mem_cls()
-            if self._f_mem(self._dev, ctypes.byref(m)) != NVML_SUCCESS:
-                return None, None
-            return int(m.used), int(m.total)
-        except Exception:
-            return None, None
+        frame = _system_sample()
+        return frame.GpuMemoryUsed, frame.GpuMemoryTotal
 
     def temp(self):
-        """GPU 温度 °C，读不到就是 None。"""
-        if not self.available:
-            return None
-        return self._u32(self._f_temp, NVML_TEMPERATURE_GPU)
+        value = sampler(device_profile()).request("gpu temperature")
+        return int(value) if value and value != "-" else None
 
-    def why_unavailable(self) -> str:
-        return self._why
+    def why_unavailable(self):
+        return "" if self.available else "NVML 不可用"
 
     def close(self):
-        try:
-            if self._lib is not None:
-                fn = getattr(self._lib, "nvmlShutdown", None)
-                if fn is not None:
-                    fn()
-        except Exception:
-            pass
         self.available = False
 
 
-#: NVML 单例。找不到显卡是常态，失败也只试一次，别每次轮询都重来。
-_NVML_SINGLETON = None
-_NVML_TRIED = False
-
-
+@lru_cache(maxsize=1)
 def gpu_nvml():
-    """取 NVML 单例；不可用返回 None。
-
-    ★ 只尝试一次 ★
-    没有 N 卡时每次轮询都去 WinDLL 一次是白费力气（而且会刷日志），
-    所以失败也记下来，之后直接返回 None。
-    """
-    global _NVML_SINGLETON, _NVML_TRIED
-    if not _NVML_TRIED:
-        _NVML_TRIED = True
-        try:
-            g = NvmlGpu()
-            if g.available:
-                _NVML_SINGLETON = g
-            else:
-                Log.write(f"[sensors] NVML 不可用：{g.why_unavailable()}")
-        except Exception:
-            Log.exception("gpu_nvml")
-    return _NVML_SINGLETON
-
-
-# 4.7 CPU 频率 —— CallNtPowerInformation(ProcessorInformation)
-#: POWER_INFORMATION_LEVEL::ProcessorInformation
-_PI_PROCESSOR_INFORMATION = 11
-#: GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)
-_ALL_PROCESSOR_GROUPS = 0xFFFF
-
-
-class _ProcessorPowerInformation(ctypes.Structure):
-    """PROCESSOR_POWER_INFORMATION —— 每个逻辑核一组。"""
-    _fields_ = [("Number", ctypes.c_ulong),
-                ("MaxMhz", ctypes.c_ulong),
-                ("CurrentMhz", ctypes.c_ulong),
-                ("MhzLimit", ctypes.c_ulong),
-                ("MaxIdleState", ctypes.c_ulong),
-                ("CurrentIdleState", ctypes.c_ulong)]
-
-
-#: (CallNtPowerInformation, GetActiveProcessorCount) 的懒加载缓存；
-#: 加载失败记成 False，之后不再重试。
-_POWRPROF_CPU = None
-
-
-def _powrprof_cpu():
-    global _POWRPROF_CPU
-    if _POWRPROF_CPU is None:
-        try:
-            lib = ctypes.WinDLL("powrprof")
-            fn = lib.CallNtPowerInformation
-            # 参数类型必须显式声明：OutputBuffer 是 64 位指针，
-            # 默认按 int 传会被截断成 32 位 —— 那就直接写坏内存了。
-            fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong,
-                           ctypes.c_void_p, ctypes.c_ulong]
-            fn.restype = ctypes.c_long
-            k32 = ctypes.WinDLL("kernel32")
-            k32.GetActiveProcessorCount.argtypes = [ctypes.c_ushort]
-            k32.GetActiveProcessorCount.restype = ctypes.c_ulong
-            _POWRPROF_CPU = (fn, k32)
-        except Exception:
-            Log.exception("_powrprof_cpu")
-            _POWRPROF_CPU = False
-    return _POWRPROF_CPU
-
-
-def _cpu_nominal_mhz():
-    """额定频率 MHz（= 上面 MaxMhz 那个数），读不到 None。"""
-    pair = _powrprof_cpu()
-    if not pair:
-        return None
-    fn, k32 = pair
     try:
-        n = int(k32.GetActiveProcessorCount(_ALL_PROCESSOR_GROUPS))
-        if n <= 0 or n > 1024:
-            return None
-        buf = (_ProcessorPowerInformation * n)()
-        rc = fn(_PI_PROCESSOR_INFORMATION, None, 0,
-                ctypes.byref(buf), ctypes.sizeof(buf))
-        if rc != 0 or buf[0].MaxMhz == 0:
-            return None
-        mx = 0
-        for i in range(n):
-            mx = max(mx, int(buf[i].MaxMhz))
-        return mx or None
-    except Exception:
-        Log.exception("_cpu_nominal_mhz")
-        return None
+        gpu = NvmlGpu()
+        if gpu.available:
+            return gpu
+    except OSError:
+        Log.exception("gpu_nvml")
+    return None
 
 
-#: PDH：性能计数器。% Processor Performance 是**相对额定频率**的百分比。
-PDH_FMT_DOUBLE = 0x00000200
-_PDH_LIB = None
-_PDH_QUERY = None
-_PDH_COUNTER = None
-
-
-class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
-    """PDH_FMT_COUNTERVALUE —— CStatus + 一个联合体。
-
-    ★ 联合体这一层不能省 ★
-    结构是 { DWORD CStatus; union { long; double; LONGLONG; ... } u; }。
-    按 CStatus + double 直接平铺是**错的** —— 对齐后联合体在偏移 8，
-    中间有 4 字节填充。少写这 4 字节会读到一个错位的 double。
-    """
-    class _U(ctypes.Union):
-        _fields_ = [("longValue", ctypes.c_long),
-                    ("doubleValue", ctypes.c_double),
-                    ("largeValue", ctypes.c_longlong),
-                    ("AnsiStringValue", ctypes.c_char_p),
-                    ("WideStringValue", ctypes.c_wchar_p)]
-    _anonymous_ = ("u",)
-    _fields_ = [("CStatus", ctypes.c_ulong), ("u", _U)]
-
-
-def _pdh_open():
-    """开一次 PDH 查询并挂上计数器；成功返回 (lib, query, counter)。
-
-    ★ 用 PdhAddEnglishCounterW ★
-    中文 Windows 上的计数器名是中文的（"处理器信息"），
-    带 English 的那个函数只认英文名，反而在任何语言下都通用。
-    """
-    global _PDH_LIB, _PDH_QUERY, _PDH_COUNTER
-    if _PDH_LIB is False:
-        return None
-    if _PDH_LIB is not None and _PDH_COUNTER:
-        return _PDH_LIB, _PDH_QUERY, _PDH_COUNTER
-    try:
-        lib = ctypes.WinDLL("pdh")
-        P = ctypes.POINTER(ctypes.c_void_p)
-        lib.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_size_t, P]
-        lib.PdhOpenQueryW.restype = ctypes.c_ulong
-        lib.PdhAddEnglishCounterW.argtypes = [ctypes.c_void_p,
-                                              ctypes.c_wchar_p,
-                                              ctypes.c_size_t, P]
-        lib.PdhAddEnglishCounterW.restype = ctypes.c_ulong
-        lib.PdhCollectQueryData.argtypes = [ctypes.c_void_p]
-        lib.PdhCollectQueryData.restype = ctypes.c_ulong
-        lib.PdhGetFormattedCounterValue.argtypes = [
-            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(_PDH_FMT_COUNTERVALUE)]
-        lib.PdhGetFormattedCounterValue.restype = ctypes.c_ulong
-
-        q = ctypes.c_void_p()
-        if lib.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
-            raise OSError("PdhOpenQueryW 失败")
-        c = ctypes.c_void_p()
-        # 用 _Total 而不是逐个核取最大：这个计数器本来就是按核给的，
-        # _Total 已经是我们想要的那条曲线，且少绕一圈。
-        path = r"\Processor Information(_Total)\% Processor Performance"
-        if lib.PdhAddEnglishCounterW(q, path, 0, ctypes.byref(c)) != 0:
-            raise OSError("PdhAddEnglishCounterW 失败（可能没有该计数器）")
-        # 先采一次当基线 —— 差值型计数器第一次采不到值
-        lib.PdhCollectQueryData(q)
-        _PDH_LIB, _PDH_QUERY, _PDH_COUNTER = lib, q, c
-        return lib, q, c
-    except Exception:
-        Log.exception("_pdh_open")
-        _PDH_LIB = False
-        return None
-
-
-#: 上一次换算得到的**可信** CPU 频率（MHz）。
-#: 作用：PDH 偶尔给出瞬时尖峰（换算成 5000~9000 MHz 那种），
-#: 这里记住最后一个合理值，尖峰时沿用它，界面就不会闪 "--"。
-_CPU_MHZ_LAST = [None]
-
-#: 当前的频率上限（MHz）。初始为 None，第一次调用时按"额定 × 2.2"算出来；
-#: 之后可以被 cpu_mhz() 自学习抬高 —— 见那里关于 13980HX/7945HX 的注释。
-_CPU_MHZ_CAP = [None]
-
-#: 连续超过上限的次数。达到 5 次就认为"不是尖峰，是这台机器真的这么快"，
-#: 把上限抬高。单次超限会被丢弃，不会触发抬高。
-_CPU_MHZ_OVER = [0]
+def _system_sample():
+    return sampler(device_profile()).metrics(Sample())
 
 
 def cpu_mhz():
-    """读处理器频率，失败时退回最近一次有效值。"""
-    nominal = _cpu_nominal_mhz()
-    got = _pdh_open()
-    if not got:
-        return None, nominal
-    lib, q, c = got
-    try:
-        if lib.PdhCollectQueryData(q) != 0:
-            return None, nominal
-        val = _PDH_FMT_COUNTERVALUE()
-        typ = ctypes.c_ulong()
-        rc = lib.PdhGetFormattedCounterValue(
-            c, PDH_FMT_DOUBLE, ctypes.byref(typ), ctypes.byref(val))
-        if rc != 0 or val.CStatus != 0:
-            return None, nominal
-        pct = float(val.doubleValue)
-        # 合理区间兜底：低于 5% 或高于 400% 都当成读数异常
-        if not (5.0 <= pct <= 400.0):
-            return None, nominal
-        if not nominal:
-            return None, None
-        mhz = nominal * pct / 100.0
-
-        if _CPU_MHZ_CAP[0] is None:
-            _CPU_MHZ_CAP[0] = min(6000.0, nominal * 2.2)
-        _hard = 8000.0
-        _cap = min(_hard, _CPU_MHZ_CAP[0])
-        if mhz < 200.0 or mhz > _cap:
-            _CPU_MHZ_OVER[0] += 1
-            if _CPU_MHZ_OVER[0] >= 5 and mhz <= _hard:
-                _CPU_MHZ_CAP[0] = min(_hard, mhz * 1.05)
-                _CPU_MHZ_OVER[0] = 0
-                Log.write(f"[cpu] 频率上限自动抬到 {_CPU_MHZ_CAP[0]:.0f} MHz"
-                          f"（连续 5 次实测超过旧上限，说明这台机器睿频更高）")
-            else:
-                prev = _CPU_MHZ_LAST[0]
-                return (prev if prev is not None else None), nominal
-        else:
-            _CPU_MHZ_OVER[0] = 0
-        _CPU_MHZ_LAST[0] = int(round(mhz))
-        return int(round(mhz)), nominal
-    except Exception:
-        Log.exception("cpu_mhz")
-        return None, nominal
-
-
-#: CPU 封装功耗：PDH 的 \Energy Meter(...PKG)\Power（Intel RAPL）。
-#:
-#: ★ 这是白拿的 ★
-#: 本机实测，PDH 直接把 RAPL 暴露出来了：
-#:     \Energy Meter(RAPL_Package0_PKG)\Power
-#: 所以**不需要驱动、不需要 .NET、不需要那 37 MB** ——
-#: 和 CPU 频率用的是同一条 pdh.dll 通道。
-#: （原先判断"只能走 MSR + 签名驱动"是错的。）
-#:
-#: ★ 实例名不写死 ★
-#: 先用 PdhExpandWildCardPathW 展开 \Energy Meter(*)\Power，
-#: 再挑名字里带 PKG 的那个 —— 万一平台换了命名，这里还认得出来。
-_PDH_POWER = None
-_PDH_POWER_TRIED = False
-
-
-def _pdh_power_open():
-    """挂上 CPU 封装功耗的计数器，成功返回 (lib, query, counter)。"""
-    global _PDH_POWER, _PDH_POWER_TRIED
-    if _PDH_POWER_TRIED:
-        return _PDH_POWER
-    _PDH_POWER_TRIED = True
-    try:
-        lib = ctypes.WinDLL("pdh")
-        P = ctypes.POINTER(ctypes.c_void_p)
-        lib.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_size_t, P]
-        lib.PdhOpenQueryW.restype = ctypes.c_ulong
-        lib.PdhAddEnglishCounterW.argtypes = [ctypes.c_void_p,
-                                              ctypes.c_wchar_p,
-                                              ctypes.c_size_t, P]
-        lib.PdhAddEnglishCounterW.restype = ctypes.c_ulong
-        lib.PdhCollectQueryData.argtypes = [ctypes.c_void_p]
-        lib.PdhCollectQueryData.restype = ctypes.c_ulong
-        lib.PdhGetFormattedCounterValue.argtypes = [
-            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(_PDH_FMT_COUNTERVALUE)]
-        lib.PdhGetFormattedCounterValue.restype = ctypes.c_ulong
-        exp = lib.PdhExpandWildCardPathW
-        exp.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
-                        ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong]
-        exp.restype = ctypes.c_ulong
-
-        # ① 展开通配，找 PKG 那个实例
-        size = ctypes.c_ulong(0)
-        exp(None, r"\Energy Meter(*)\Power", None, ctypes.byref(size), 0)
-        if size.value <= 0:
-            Log.write("[power] PDH 里没有 Energy Meter，CPU 功耗读不到")
-            return None
-        buf = ctypes.create_unicode_buffer(size.value)
-        if exp(None, r"\Energy Meter(*)\Power", buf,
-               ctypes.byref(size), 0) != 0:
-            return None
-        paths = [x for x in buf[:size.value].split("\0") if x]
-        pick = ""
-        for p in paths:                       # 先找封装（PKG）
-            if "_PKG" in p.upper():
-                pick = p
-                break
-        if not pick:                          # 再退到总计
-            for p in paths:
-                if "_TOTAL" in p.upper():
-                    pick = p
-                    break
-        if not pick:
-            Log.write(f"[power] Energy Meter 里没有 PKG 实例：{paths}")
-            return None
-
-        # ② 挂上去
-        q = ctypes.c_void_p()
-        if lib.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
-            return None
-        c = ctypes.c_void_p()
-        if lib.PdhAddEnglishCounterW(q, pick, 0, ctypes.byref(c)) != 0:
-            return None
-        lib.PdhCollectQueryData(q)            # 采一次当基线（差值型计数器）
-        _PDH_POWER = (lib, q, c)
-        Log.write(f"[power] CPU 功耗走 PDH：{pick}")
-        return _PDH_POWER
-    except Exception:
-        Log.exception("_pdh_power_open")
-        return None
+    frame = _system_sample()
+    return frame.CpuMhz, frame.CpuMaxMhz
 
 
 def cpu_power_w():
-    """CPU 封装功耗（瓦），读不到返回 None。"""
-    got = _pdh_power_open()
-    if not got:
-        return None
-    lib, q, c = got
-    try:
-        if lib.PdhCollectQueryData(q) != 0:
-            return None
-        val = _PDH_FMT_COUNTERVALUE()
-        typ = ctypes.c_ulong()
-        if lib.PdhGetFormattedCounterValue(
-                c, PDH_FMT_DOUBLE, ctypes.byref(typ),
-                ctypes.byref(val)) != 0:
-            return None
-        if val.CStatus != 0:
-            return None
-        # ★ 这个计数器的单位是毫瓦，不是瓦 ★
-        # 实测空载读到 7500~11000 —— 也就是 7.5~11 W，正是一颗笔记本
-        # CPU 封装空载的样子。
-        # 我原先按"瓦"处理，于是 10948 被下面那道 0~300W 的合理性检查
-        # 当成读数异常丢掉 —— **这才是"一直读不到"的真正原因**，
-        # 和计数器路径、机器名前缀、采样间隔都没关系
-        # （逐步诊断里每个 rc 都是 0x00000000）。
-        w = float(val.doubleValue) / 1000.0
-        # 合理区间 0~300W：超出就是读数异常（刚开机 / 刚唤醒 / 第一次采）
-        if not (0.0 <= w <= 300.0):
-            return None
-        return round(w, 1)
-    except Exception:
-        Log.exception("cpu_power_w")
-        return None
+    return _system_sample().CpuPower
 
 
 def build_sensors(use_sim: bool = False, prefer_gmwmi: bool = True, native=None):

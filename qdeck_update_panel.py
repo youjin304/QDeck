@@ -6,9 +6,6 @@ from pathlib import Path
 
 from PySide6.QtCore import QIODevice, QSaveFile, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtNetwork import (
-    QNetworkAccessManager, QNetworkProxyFactory, QNetworkProxyQuery, QNetworkReply, QNetworkRequest,
-)
 
 import qdeck_data
 from qdeck_contact import CONTACT_EMAIL, ContactDialog
@@ -21,7 +18,7 @@ def about_panel(window, version, *, can_install, install_downloaded):
     box.addWidget(label("广达第三方控制台", "muted"))
     status = label("", "muted")
     status.setWordWrap(True)
-    network = QNetworkAccessManager(frame)
+    network = None
     asset = None
 
     def contact():
@@ -34,6 +31,7 @@ def about_panel(window, version, *, can_install, install_downloaded):
             status.setText("无法打开浏览器。")
 
     def finished(reply):
+        from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
         nonlocal asset
         code = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
         error = reply.error()
@@ -69,6 +67,10 @@ def about_panel(window, version, *, can_install, install_downloaded):
             install.setVisible(bool(asset and installed_build() and not (window.options.sim or window.options.benchmark)))
 
     def request_release(url, *, download=False):
+        nonlocal network
+        from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxyFactory, QNetworkProxyQuery, QNetworkRequest
+        if network is None:
+            network = QNetworkAccessManager(frame)
         url = QUrl(url)
         proxies = QNetworkProxyFactory.systemProxyForQuery(QNetworkProxyQuery(url))
         if proxies:
@@ -93,6 +95,7 @@ def about_panel(window, version, *, can_install, install_downloaded):
         reply.finished.connect(lambda: finished(reply))
 
     def install_update():
+        from PySide6.QtNetwork import QNetworkReply
         if not asset or not can_install() or not installed_build():
             return
         directory = Path(os.environ.get("LOCALAPPDATA") or qdeck_data.app_data_dir()) / "QDeck" / "updates"

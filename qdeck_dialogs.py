@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout,
 )
 
-from qdeck_widgets import fade_window, label, motion_enabled
+from qdeck_widgets import GAP, PAGE_INSET, SECTION_GAP, fade_window, label, motion_enabled
 
 
 StandardButton = QDialogButtonBox.StandardButton
@@ -51,9 +51,10 @@ class PanelDialog(DialogMotion, QDialog):
         self.surface.setProperty("dialogSurface", True)
         outer.addWidget(self.surface)
         self.body = QVBoxLayout(self.surface)
-        self.body.setContentsMargins(20, 14, 20, 18)
-        self.body.setSpacing(12)
+        self.body.setContentsMargins(PAGE_INSET, SECTION_GAP, PAGE_INSET, SECTION_GAP)
+        self.body.setSpacing(SECTION_GAP)
         heading = QHBoxLayout()
+        heading.setSpacing(GAP)
         heading.addWidget(label(title, "section"), 1)
         close = QPushButton("×")
         close.setProperty("quiet", True)

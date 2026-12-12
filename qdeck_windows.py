@@ -1103,6 +1103,15 @@ PERF_MODE_INFO = {k: (PERF_DISPLAY_NAME.get(k, n), g, m, d)
                   for k, n, g, m, d in PERF_MODES}
 #: 电源方案 GUID(小写, 无花括号) -> ControlCenter 键
 PERF_GUID_TO_KEY = {g.lower().strip("{}"): k for k, _n, g, _m, _d in PERF_MODES}
+# Private GUIDs keep our plans distinct from the OEM installer and uninstaller.
+QDECK_POWER_GUIDS = {
+    "PowerSaving": "314658bc-3744-5e9c-bf31-52009c22bbe2",
+    "Game": "a3df803a-a69c-5108-b85e-4019416f3914",
+    "HighPerformance": "35214245-83f8-56b2-aa94-4aacf6f8dac7",
+}
+PERF_GUID_TO_KEY.update({guid: key for key, guid in QDECK_POWER_GUIDS.items()})
+_BALANCED = "381b4222-f694-41f0-9685-ff5bb260df2e"
+_BOOST = {"PowerSaving": 3, "Game": 1, "HighPerformance": 2}
 
 #: ControlCenter 键 -> SMI SetPowerMode(768) 的模式号
 #: 来自反编译源码 refresh_power_plan()：
@@ -1660,15 +1669,16 @@ def get_control_center_mode():
         return None
 
 
-def set_control_center_mode(mode: int, *, allow_fallback=True) -> bool:
-    """同步原厂守护进程保存的档位。"""
-    path = _cc_reg_path() if allow_fallback else find_cc_registry()
+def set_control_center_mode(mode: int) -> bool:
+    """Only synchronize an existing OEM installation. Never create OEM keys."""
+    if not find_official_cc_exe():
+        return True
+    path = find_cc_registry()
     if not path:
         return False
     try:
         import winreg
-        open_key = winreg.CreateKeyEx if allow_fallback else winreg.OpenKey
-        with open_key(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE) as k:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE) as k:
             winreg.SetValueEx(k, CC_REG_VALUE, 0, winreg.REG_DWORD, int(mode))
         Log.write(f"[perfmode] 已写入 ControlCenter 注册表 "
                   f"{CC_REG_VALUE}={mode}")
@@ -1713,6 +1723,9 @@ def _powrprof():
         lib.PowerGetActiveScheme.restype = _wt.DWORD
         lib.PowerSetActiveScheme.argtypes = [_wt.HKEY, ctypes.c_void_p]
         lib.PowerSetActiveScheme.restype = _wt.DWORD
+        lib.PowerEnumerate.argtypes = [_wt.HKEY, ctypes.c_void_p, ctypes.c_void_p, _wt.DWORD,
+                                       _wt.DWORD, ctypes.c_void_p, ctypes.POINTER(_wt.DWORD)]
+        lib.PowerEnumerate.restype = _wt.DWORD
         # LocalFree 必须显式声明参数类型：默认按 int 传会把 64 位指针截断
         k32 = ctypes.WinDLL("kernel32")
         k32.LocalFree.argtypes = [ctypes.c_void_p]
@@ -1771,7 +1784,7 @@ def set_active_power_scheme(guid: str) -> bool:
 
 
 def perf_mode_of_scheme(guid: str) -> str:
-    """电源方案 GUID -> ControlCenter 模式键；不是它管的方案就返回空串。"""
+    """Recognize either the OEM or the corresponding standalone scheme."""
     return PERF_GUID_TO_KEY.get((guid or "").lower().strip("{}"), "")
 
 
@@ -1811,3 +1824,82 @@ def installed_power_schemes() -> dict:
     except Exception:
         Log.exception("installed_power_schemes")
     return out
+
+
+def power_scheme_guids():
+    """PowerEnumerate also works when the registry scheme tree denies direct reads."""
+    pair = _powrprof()
+    if pair:
+        plans = set()
+        guid = ctypes.create_string_buffer(16)
+        while True:
+            size = wintypes.DWORD(16)
+            rc = pair[0].PowerEnumerate(None, None, None, 16, len(plans), guid, ctypes.byref(size))
+            if rc == 259:  # ERROR_NO_MORE_ITEMS
+                return plans
+            if rc or size.value != 16:
+                break
+            value = _guid_bytes_to_str(guid.raw).strip("{}")
+            if value in plans:
+                break
+            plans.add(value)
+    return set(installed_power_schemes())
+
+
+def _powercfg(*args):
+    exe = os.path.join(os.environ["SystemRoot"], "System32", "powercfg.exe")
+    try:
+        result = subprocess.run([exe, *args], timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode == 0:
+            return True
+        Log.write(f"[perfmode] powercfg {args[0]} rc={result.returncode}")
+    except (OSError, subprocess.TimeoutExpired):
+        Log.exception(f"powercfg {args[0]}")
+    return False
+
+
+def _standalone_scheme(key, schemes):
+    """Build just the missing mode, preserving the source plan and its user settings."""
+    guid = QDECK_POWER_GUIDS[key]
+    if guid in schemes:
+        return guid
+    source = _BALANCED if _BALANCED in schemes else active_power_scheme().strip("{}").lower()
+    if not source or source not in schemes:
+        return ""
+    if not _powercfg("/duplicatescheme", source, guid):
+        return ""
+    # Windows boost policy: efficient / enabled / aggressive on AC, efficient on DC.
+    # No change to brightness, lid actions, thermal limits or OEM power tables.
+    ready = False
+    try:
+        if not _powercfg("/setacvalueindex", guid, "SUB_PROCESSOR", "PERFBOOSTMODE", str(_BOOST[key])):
+            return ""
+        if not _powercfg("/setdcvalueindex", guid, "SUB_PROCESSOR", "PERFBOOSTMODE", "3"):
+            return ""
+        if not _powercfg("/changename", guid, "QDeck · " + PERF_DISPLAY_NAME[key], "QDeck"):
+            return ""
+        ready = True
+        return guid
+    finally:
+        if not ready:
+            _powercfg("/delete", guid)
+
+
+def activate_performance(key):
+    """Run on the I/O worker. A missing OEM plan is normal on clean installations."""
+    name, original, *_ = PERF_MODE_INFO[key]
+    needs_ac = key in BATTERY_BLOCKED_MODES
+    if needs_ac and on_battery():
+        return False, "切换前已断开电源。"
+    schemes = power_scheme_guids()
+    guid = original if original in schemes else _standalone_scheme(key, schemes)
+    if not guid:
+        return False, f"Windows 未能创建「{name}」电源方案。请检查电源策略和运行日志。"
+    if needs_ac and on_battery():
+        return False, "切换前已断开电源。"
+    if not set_active_power_scheme(guid):
+        return False, f"Windows 未能启用「{name}」电源方案。"
+    if active_power_scheme().lower().strip("{}") != guid:
+        return False, "Windows 未确认所选电源方案，已停止后续联动。"
+    return True, ""

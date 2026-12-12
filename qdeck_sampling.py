@@ -1,0 +1,184 @@
+"""One private stdio channel to the Windows sampling process."""
+from __future__ import annotations
+
+import atexit
+import base64
+from dataclasses import dataclass
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+
+
+@dataclass
+class Sample:
+    Cpu: float | None = None
+    Gpu: float | None = None
+    CpuFan: int | None = None
+    GpuFan: int | None = None
+    SystemFan: int | None = None
+    Ssd: float | None = None
+    Board: float | None = None
+    Bridge: float | None = None
+    FirmwareReady: bool = False
+
+    def fill_missing(self, backup):
+        if self.Cpu is None:
+            self.Cpu = backup.Cpu
+        if self.Gpu is None:
+            self.Gpu = backup.Gpu
+        self.Ssd, self.Board, self.Bridge = backup.Ssd, backup.Board, backup.Bridge
+
+
+_METRICS = ("CpuMhz", "CpuMaxMhz", "CpuPower", "GpuCoreMhz", "GpuMemoryMhz", "GpuPower",
+            "GpuUsage", "GpuMemoryUsage", "GpuMemoryUsed", "GpuMemoryTotal",
+            "RamUsed", "RamTotal", "RamPercent", "Battery", "Ac", "Zone")
+
+
+def _number(value):
+    if not value:
+        return None
+    return int(value) if value.isdecimal() else float(value)
+
+
+def _program():
+    root = Path(__file__).resolve().parent
+    if getattr(sys, "frozen", False):
+        return root / "data/QDeck.Sampling.exe"
+    from native.build import build_sampling
+    return build_sampling(root / "build" / "sampling")
+
+
+def _options(profile):
+    if profile is None:
+        return ("--sim", "500")
+    mode = "--native" if profile.uses_native_wmi else "--legacy"
+    minimum = profile.default_poll_ms if profile.has_fan_control else 500
+    def codes(values):
+        return ",".join(map(str, sorted(values))) or "-"
+    return (mode, str(minimum), codes(profile.firmware_reads),
+            codes(profile.firmware_writes), codes(dict(profile.light_zones)))
+
+
+class SamplingHost:
+    def __init__(self, options):
+        self.options = options
+        self._lock = threading.Lock()
+        self._responses = queue.Queue()
+        self.tray_events = queue.Queue()
+        self.tick = threading.Event()
+        self.process = subprocess.Popen(
+            [str(_program()), *options], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        self._reader = threading.Thread(target=self._listen, name="sampling-pipe", daemon=True)
+        self._reader.start()
+
+    def _listen(self):
+        try:
+            with self.process.stdout as stream:
+                for line in stream:
+                    if line.rstrip() == b"tick":
+                        self.tick.set()
+                    elif line.startswith(b"tray "):
+                        self.tray_events.put(line[5:].strip().decode("ascii"))
+                    else:
+                        self._responses.put(line.rstrip(b"\r\n"))
+        finally:
+            self._responses.put(None)
+            self.tray_events.put("disconnected")
+            self.tick.set()
+
+    def request(self, command):
+        with self._lock:
+            if self.process.poll() is not None:
+                raise BrokenPipeError("Sampling process exited")
+            self.process.stdin.write(command.encode("ascii") + b"\n")
+            self.process.stdin.flush()
+            try:
+                # A driver transition and its rollback may each wait for PnP.
+                response = self._responses.get(timeout=90 if command.startswith("display ") else 10)
+            except queue.Empty:
+                self.process.kill()
+                self.process.wait()
+                raise TimeoutError("Sampling process timed out") from None
+            if response is None:
+                raise BrokenPipeError("Sampling process disconnected")
+            status, _, data = response.decode("ascii").partition(" ")
+            if status != "ok":
+                raise OSError(f"Sampling {command.split()[0]} failed: {data}")
+            return data
+
+    def thermal(self, command):
+        values = self.request(command).split(" ")
+        if len(values) != 8:
+            raise ValueError("Invalid temperature response")
+        return Sample(*map(_number, values))
+
+    def decode(self, buffer, system):
+        raw = base64.b64encode(bytes(buffer)).decode("ascii")
+        extra = base64.b64encode(bytes(system)).decode("ascii") if system is not None else "-"
+        frame = self.thermal(f"decode {raw} {extra}")
+        frame.FirmwareReady = frame.Cpu is not None and frame.Gpu is not None
+        return frame
+
+    def metrics(self, frame, *, history_only=False):
+        present = any(value is not None for value in
+                      (frame.Cpu, frame.Gpu, frame.CpuFan, frame.GpuFan, frame.SystemFan))
+        command = "metrics zone" if present else "metrics skip"
+        values = self.request(command + (" history" if history_only else "")).split(" ")
+        for key, value in zip(_METRICS, values, strict=True):
+            setattr(frame, key, _number(value))
+        return frame
+
+    def exchange(self, packet):
+        response = self.request("exchange " + base64.b64encode(packet).decode("ascii"))
+        return None if response == "-" else base64.b64decode(response, validate=True)
+
+    def close(self):
+        with self._lock:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                # Windows can invalidate the pipe before the child is reaped.
+                pass
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+            self._reader.join(timeout=1)
+
+
+_lock = threading.Lock()
+_host = None
+
+
+def sampler(profile=None):
+    global _host
+    options = _options(profile)
+    with _lock:
+        if _host is not None and _host.options != options:
+            raise RuntimeError("Close the current sampling session before changing profiles")
+        if _host is not None and _host.process.poll() is not None:
+            _host.close()
+            _host = None
+        if _host is None:
+            _host = SamplingHost(options)
+        return _host
+
+
+def sampling_process():
+    host = _host
+    if host is not None and host.process.poll() is None:
+        return host.process
+    return None
+
+
+@atexit.register
+def close_sampler():
+    global _host
+    with _lock:
+        if _host is not None:
+            _host.close()
+            _host = None

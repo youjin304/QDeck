@@ -37,6 +37,7 @@ class PerformanceModeTests(unittest.TestCase):
                     options=SimpleNamespace(sim=False, benchmark=False),
                     quitting=False,
                     performance_pending=False,
+                    graphics_pending=False,
                     firmware_backend=Mock(),
                     run_io=Mock(),
                 )

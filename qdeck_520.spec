@@ -4,6 +4,7 @@ import os
 import re
 
 from PyInstaller.utils.win32 import versioninfo
+from native.build import build_mux, build_sampling
 from qdeck_probe_files import PROBE_ASSEMBLIES, PROBE_PLUGINS
 from qdeck_updates import version_parts
 
@@ -26,6 +27,8 @@ version_resource = versioninfo.VSVersionInfo(
 assets = root / "data"
 resources = [(str(assets / name), "data") for name in
              ("qdeck-shell.ico", "fancontrol.ico", "LibreHardwareMonitorLib.dll", "nbfc.exe")]
+resources.append((str(build_mux(Path(workpath) / "native", force=True)), "data"))
+resources.append((str(build_sampling(Path(workpath) / "native", force=True)), "data"))
 probe_assets = root / "build_setup"
 resources.extend((str(probe_assets / name), "data") for name in ("ec-probe.exe", *PROBE_ASSEMBLIES)
                  if name != "nbfc.exe")
@@ -46,13 +49,12 @@ if lighting_assets.is_dir():
 
 a = Analysis(
     [str(entry)], pathex=[str(root)], datas=resources,
-    hiddenimports=["clr", "clr_loader", "pythonnet", "pycparser.lextab", "pycparser.yacctab",
-                   "PIL.IcoImagePlugin", "PIL.JpegImagePlugin"],
-    excludes=["tkinter", "_tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6.QtQml",
+    hiddenimports=["PIL.IcoImagePlugin", "PIL.JpegImagePlugin"],
+    excludes=["clr", "clr_loader", "pythonnet", "tkinter", "_tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6.QtQml",
               "PySide6.QtQuick", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
               "numpy", "scipy", "matplotlib", "pandas", "IPython", "pytest",
               "pkg_resources", "setuptools"],
-    optimize=1,  # Python.NET uses pycparser, whose grammar is stored in docstrings.
+    optimize=1,
 )
 
 plugins = {"qwindows.dll", "qico.dll", "qjpeg.dll", "qschannelbackend.dll"}
