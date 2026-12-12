@@ -4,10 +4,10 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLineEdit,
-    QPushButton, QVBoxLayout,
+    QVBoxLayout,
 )
 
-from qdeck_widgets import GAP, PAGE_INSET, SECTION_GAP, fade_window, label, motion_enabled
+from qdeck_widgets import GAP, ActionButton, PAGE_INSET, SECTION_GAP, fade_window, label, motion_enabled
 
 
 StandardButton = QDialogButtonBox.StandardButton
@@ -56,7 +56,7 @@ class PanelDialog(DialogMotion, QDialog):
         heading = QHBoxLayout()
         heading.setSpacing(GAP)
         heading.addWidget(label(title, "section"), 1)
-        close = QPushButton("×")
+        close = ActionButton("×")
         close.setProperty("quiet", True)
         close.setAccessibleName("关闭")
         close.setAutoDefault(False)
@@ -155,7 +155,7 @@ def dialog_color(owner, initial):
     dialog.body.addWidget(field)
     presets = QHBoxLayout()
     for hex_color in ("#11665e", "#376ad0", "#754ab7", "#af4a68", "#a25429", "#287248", "#eaf1f2", "#142529"):
-        swatch = QPushButton()
+        swatch = ActionButton()
         swatch.setAutoDefault(False)
         swatch.setFixedSize(30, 30)
         swatch.setStyleSheet(f"background: {hex_color}; border-radius: 9px;")

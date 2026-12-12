@@ -11,7 +11,7 @@ using System.Windows.Forms;
 using QDeck.Sampling;
 
 [assembly: AssemblyTitle("QDeck 温控监控 · 模拟版")]
-[assembly: AssemblyVersion("5.36.0.0")]
+[assembly: AssemblyVersion("5.36.2.0")]
 
 namespace QDeck.Desktop
 {
@@ -63,7 +63,7 @@ namespace QDeck.Desktop
 
         public MonitorWindow()
         {
-            Text = "QDeck 5.36  ·  温控监控  ·  模拟版";
+            Text = "QDeck 5.36.2  ·  温控监控  ·  模拟版";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             StartPosition = FormStartPosition.CenterScreen;
         }

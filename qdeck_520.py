@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-APP_VERSION = "5.36"
+APP_VERSION = "5.36.2"
 
 
 def arguments(argv):
@@ -39,7 +39,7 @@ if __name__ == "__main__" and {"--tray", "--startup"}.intersection(sys.argv[1:])
 
 from PySide6.QtCore import (
     QByteArray, QEasingCurve, QEvent, QFileSystemWatcher, QParallelAnimationGroup, QPoint, QPointF, QProcess,
-    QPropertyAnimation, QRect, QRegularExpression, QSignalBlocker, Qt, QTimer, Signal,
+    QPropertyAnimation, QRect, QRegularExpression, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
     QColor, QCursor, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPalette,
@@ -64,9 +64,11 @@ import qdeck_windows
 import qdeck_tray
 from qdeck_camera import built_in_camera, set_camera_enabled
 from qdeck_dialogs import MessageDialog, PanelDialog, dialog_color, dialog_file, dialog_text
+from qdeck_desktop import DESKTOP
+from qdeck_navigation import CommandPanel, Dock, Section, StatusLabel, ToolbarAction
 from qdeck_power import EnergySaverNotifications
 from qdeck_widgets import (
-    GAP, GRID, PAGE_INSET, SECTION_GAP, UI_FONT, AnimatedMenu, ComboBox, CurvePlot,
+    GAP, GRID, PAGE_INSET, SECTION_GAP, UI_FONT, AnimatedMenu, BatteryIcon, ComboBox, CurvePlot,
     LightingPreview, Navigation, OverviewIcon, PeripheralControl, Plot, Switch, TraceSwatch,
     button, card, colors, fade_window, glyph_icon, label, motion_enabled,
     row, setting_row, stylesheet,
@@ -80,7 +82,8 @@ TEXT_SIZES = (80, 90, 100, 110, 125, 140)
 FAN_CONTROL_UNAVAILABLE = "风扇由固件调速。当前机型的写入通道尚未验证，无法启用跟随曲线。"
 THEMES = (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统"), ("custom", "自定义"))
 OVERVIEW, FANS, PERIPHERALS, HISTORY, SETTINGS, HELP = range(6)
-ICONS = ("layout-dashboard", "fan", "keyboard", "chart-no-axes-combined", "settings", "circle-question-mark")
+PAGE_IDS = dict(overview=OVERVIEW, fans=FANS, peripherals=PERIPHERALS,
+                history=HISTORY, settings=SETTINGS, help=HELP)
 
 
 def themed_icon(key, color):
@@ -208,6 +211,7 @@ class Window(QWidget):
         self.last_sample = None
         self.last_chart = None
         self.last_details = 0
+        self.next_battery = 0
         self.quitting = False
         self.exit_allowed = False
         self.exit_requested = False
@@ -219,6 +223,8 @@ class Window(QWidget):
         self.acpi_record_id = startup.record if existing else None
         self.acpi_last_timeout_at = None
         self.acpi_timeouts = 0
+        self.seen_timeouts = 0
+        self.notices = {}
         self.acpi_access = None
         self.active_page = None
         self.ec_dialog = None
@@ -436,7 +442,7 @@ class Window(QWidget):
         QApplication.instance().setProperty("qdeckMotion", self.cfg.get("ui", "animations", default=True))
         root = QVBoxLayout(self)
         root.setContentsMargins(PAGE_INSET, SECTION_GAP, PAGE_INSET, GAP)
-        root.setSpacing(SECTION_GAP)
+        root.setSpacing(12)
         toolbar = QFrame()
         toolbar.setProperty("card", True)
         toolbar.setProperty("surface", "toolbar")
@@ -444,22 +450,29 @@ class Window(QWidget):
         bar.setContentsMargins(SECTION_GAP, GAP, GAP, GAP)
         bar.setSpacing(GAP)
         bar.addWidget(label("QDeck", "section"))
-        bar.addSpacing(GAP)
+        self.feedback = StatusLabel()
+        bar.addWidget(self.feedback, 1)
+        self.ec_notice = button("", self.show_ec_diagnostics)
+        self.ec_notice.setProperty("ecNotice", True)
+        self.ec_notice.hide()
+        bar.addWidget(self.ec_notice)
+        self.search = button("搜索功能     Ctrl K", self.commands)
+        self.search.setProperty("search", True)
+        self.search.setIcon(glyph_icon("search", self.theme_colors["muted"]))
+        bar.addWidget(self.search)
+        QShortcut(QKeySequence("Ctrl+K"), self, self.commands).setAutoRepeat(False)
         self.nav = QButtonGroup(self)
-        self.navigation = Navigation()
-        for index, (caption, icon) in enumerate(zip(
-                ("概览", "风扇", "外设", "历史", "设置", "说明"), ICONS)):
-            tab = button(caption, lambda checked=False, index=index: self.goto(index), icon=icon)
-            tab.setProperty("nav", True)
-            tab.setCheckable(True)
+        self.navigation = Dock(self.palette_colors)
+        self.navigation.zoom_enabled = self.cfg.get("ui", "dock_zoom", default=True)
+        for entry in DESKTOP["pages"]:
+            index = PAGE_IDS[entry["id"]]
+            tab = self.navigation.add_tile(entry)
+            tab.clicked.connect(lambda checked=False, index=index: self.goto(index))
             tab.toggled.connect(lambda checked, w=tab: self.update_nav_icon(w))
             self.nav.addButton(tab, index)
-            self.navigation.buttons.addWidget(tab)
-        bar.addWidget(self.navigation)
-        bar.addStretch()
-        self.theme_button = button("", self.toggle_theme)
+        self.theme_button = ToolbarAction("theme", self.toggle_theme)
         bar.addWidget(self.theme_button)
-        self.window_button = button("全屏", self.toggle_fullscreen)
+        self.window_button = ToolbarAction("window", self.toggle_fullscreen)
         self.window_button.setToolTip("F11 切换全屏 · Esc 返回小窗")
         bar.addWidget(self.window_button)
         QShortcut(QKeySequence("F11"), self, self.toggle_fullscreen).setAutoRepeat(False)
@@ -471,17 +484,18 @@ class Window(QWidget):
         self.pages = {}
         root.addWidget(self.stack, 1)
         status_row = QHBoxLayout()
-        self.status = label("正在启动监控…", "muted")
-        self.timestamp = label("", "muted", numeric=True)
-        self.feedback = label("", "muted")
-        self.ec_notice = button("", self.show_ec_diagnostics)
-        self.ec_notice.setProperty("ecNotice", True)
-        self.ec_notice.hide()
-        status_row.addWidget(self.status)
-        status_row.addWidget(self.ec_notice)
-        status_row.addWidget(self.feedback)
-        status_row.addStretch()
-        status_row.addWidget(self.timestamp)
+        self.status = StatusLabel()
+        self.status.setText("正在启动监控…")
+        self.timestamp = StatusLabel()
+        self.timestamp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        status_row.addWidget(self.status, 1)
+        shell = QFrame()
+        shell.setProperty("surface", "dock")
+        dock_box = QHBoxLayout(shell)
+        dock_box.setContentsMargins(6, 5, 6, 5)
+        dock_box.addWidget(self.navigation)
+        status_row.addWidget(shell)
+        status_row.addWidget(self.timestamp, 1)
         root.addLayout(status_row)
         self.update_theme_button()
         self.update_window_button()
@@ -489,6 +503,39 @@ class Window(QWidget):
             self.goto(OVERVIEW)
         for tab in self.nav.buttons():
             self.update_nav_icon(tab)
+
+    def commands(self):
+        if self.quitting or QApplication.activeModalWidget():
+            return
+        previous = QApplication.focusWidget()
+        panel = CommandPanel(self)
+        panel.exec()
+        route = panel.route
+        panel.deleteLater()
+        if self.quitting:
+            return
+        if previous and previous.isVisible():
+            previous.setFocus()
+        if route is None:
+            return
+        section, key = route
+        if section == "pages":
+            self.goto(PAGE_IDS[key])
+        elif section == "settings":
+            self.goto(SETTINGS)
+            self.select_setting(self.setting_ids[key])
+        elif key == "devices":
+            self.show_device_details()
+        elif key == "diagnostics":
+            self.show_ec_diagnostics()
+
+    def set_notice(self, key, message):
+        if message:
+            self.notices[key] = message
+        else:
+            self.notices.pop(key, None)
+        self.navigation.badge(self.nav.button(SETTINGS), "•" if self.notices else "",
+                              " · ".join(self.notices.values()))
 
     def goto(self, index):
         if self.pages.get(index) is self.stack.currentWidget() and index in self.pages:
@@ -503,6 +550,8 @@ class Window(QWidget):
         tab.setChecked(True)
         self.navigation.select(tab)
         self.active_page = index
+        if index == OVERVIEW:
+            self.next_battery = 0
         self.last_chart = None
         self.refresh_view()
 
@@ -542,6 +591,7 @@ class Window(QWidget):
         QPixmapCache.clear()
         self.refresh_style()
         if persist:
+            self.search.setIcon(glyph_icon("search", palette["muted"]))
             self.cfg.set(chosen, "ui", "color_mode")
             self.update_theme_button()
             self.update_window_button()
@@ -551,9 +601,11 @@ class Window(QWidget):
                 plot.update()
             for icon in self.findChildren(OverviewIcon):
                 icon.update()
-            self.details_button.setIcon(glyph_icon("model", self.theme_colors["accent"]))
-            self.ec_button.setIcon(glyph_icon("ec", self.theme_colors["accent"]))
+            if OVERVIEW in self.pages:
+                self.details_button.setIcon(glyph_icon("model", self.theme_colors["accent"]))
+                self.ec_button.setIcon(glyph_icon("ec", self.theme_colors["accent"]))
             if hasattr(self, "editor_button"):
+                self.profile_button.setIcon(glyph_icon("disclosure", self.theme_colors["text"]))
                 self.update_editor_arrow()
 
     def refresh_style(self):
@@ -562,18 +614,16 @@ class Window(QWidget):
         QApplication.instance().setStyleSheet(stylesheet(self.theme_colors, family, scale))
 
     def update_theme_button(self):
-        self.theme_button.setText("浅色" if self.effective_theme == "dark" else "深色")
         icon = "sun" if self.effective_theme == "dark" else "moon"
-        self.theme_button.setIcon(themed_icon(icon, self.theme_colors["accent"]))
+        self.theme_button.display("浅色" if icon == "sun" else "深色", themed_icon(icon, self.theme_colors["accent"]))
 
     def update_window_button(self):
         fullscreen = self.isFullScreen()
-        self.window_button.setText("小窗" if fullscreen else "全屏")
-        self.window_button.setIcon(glyph_icon("compact" if fullscreen else "fullscreen",
-                                              self.theme_colors["accent"]))
+        self.window_button.display("小窗" if fullscreen else "全屏",
+                                   glyph_icon("compact" if fullscreen else "fullscreen", self.theme_colors["accent"]))
 
     def update_nav_icon(self, tab):
-        rgb = self.theme_colors["on_accent" if tab.isChecked() else "muted"]
+        rgb = self.theme_colors["accent" if tab.isChecked() else "muted"]
         tab.setIcon(themed_icon(tab.property("glyph"), rgb))
 
     def toggle_theme(self):
@@ -601,7 +651,7 @@ class Window(QWidget):
         self.device_values = {}
         for column, (key, caption) in enumerate((("disk", "系统盘"), ("battery", "电池"), ("model", "机型"))):
             cell, box = card()
-            icon = OverviewIcon(key, self.palette_colors, large=True)
+            icon = BatteryIcon(self.palette_colors) if key == "battery" else OverviewIcon(key, self.palette_colors, large=True)
             row(box, icon, label(caption, "muted"))
             value = label(self.model if key == "model" else "—", "section", numeric=True)
             value.setWordWrap(True)
@@ -633,14 +683,16 @@ class Window(QWidget):
         box.addWidget(self.system_fan)
         grid.addWidget(item, 1, 2)
         performance, box = self.overview_card("性能模式", "performance")
-        modes = QHBoxLayout()
-        modes.setSpacing(GAP)
-        box.addLayout(modes)
+        self.performance_navigation = Navigation(subtle=True)
+        self.performance_navigation.set_mode_track()
+        box.addWidget(self.performance_navigation)
         self.performance_buttons = {}
         for key, name, *_ in qdeck_windows.PERF_MODES:
             choice = button(name, lambda checked=False, key=key: self.apply_performance(key))
             choice.setCheckable(True)
-            modes.addWidget(choice, 1)
+            choice.confirmed_only = True
+            choice.setProperty("segment", True)
+            self.performance_navigation.buttons.addWidget(choice, 1)
             self.performance_buttons[key] = choice
         self.performance_text = label("", "muted")
         box.addWidget(self.performance_text)
@@ -714,12 +766,14 @@ class Window(QWidget):
         modes = QHBoxLayout()
         self.mode_group = segmented(modes, [(name, name) for name in qdeck_config.MODE_ORDER],
                                     self.mode(), self.select_mode)
+        self.mode_group.parent().set_mode_track()
         box.addLayout(modes)
         main.addWidget(frame)
         actions = QHBoxLayout()
         actions.addWidget(label("温度与转速曲线", "section"))
         actions.addStretch()
         self.profile_button = button("方案", self.show_profiles)
+        self.profile_button.setIcon(glyph_icon("disclosure", self.theme_colors["text"]))
         self.profile_button.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         actions.addWidget(self.profile_button)
         self.editor_button = button("精调", self.toggle_editor)
@@ -739,10 +793,14 @@ class Window(QWidget):
             curves.addWidget(frame, 1)
             self.curves[chip] = plot
         main.addLayout(curves, 1)
-        self.editor, editor = card("曲线精调")
-        self.build_editor(editor)
-        self.editor.hide()
-        main.addWidget(self.editor)
+        self.editor = None
+        self.editor_open = False
+        self.editor_slide = QVariantAnimation(self.editor_button)
+        self.editor_slide.setDuration(DESKTOP["motion"]["segmentMs"])
+        self.editor_slide.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self.editor_slide.valueChanged.connect(self.draw_editor)
+        self.editor_slide.finished.connect(self.finish_editor)
+        self.fan_layout = main
         self.fan_scroll = page
         self.load_curves()
         return page
@@ -763,8 +821,8 @@ class Window(QWidget):
             plot.load(self.cfg.mode_curve(mode, chip), mode == "自定义模式")
         for btn in self.mode_group.buttons():
             btn.setChecked(btn.text() == mode)
-        if mode != "自定义模式":
-            self.editor.hide()
+        if self.editor_open and mode != "自定义模式":
+            self.set_editor_open(False)
         self.update_editor_arrow()
         self.refresh_points()
 
@@ -795,25 +853,57 @@ class Window(QWidget):
         if self.mode() != "自定义模式":
             self.explain_preset_curve()
             return
-        self.editor.setHidden(not self.editor.isHidden())
-        self.update_editor_arrow()
-        if not self.editor.isHidden():
+        if self.editor is None:
+            self.editor, editor = card("曲线精调")
+            self.build_editor(editor)
+            self.refresh_points()
+            self.fan_layout.addWidget(self.editor)
+            self.editor.setMinimumHeight(0)
+            self.editor.setMaximumHeight(0)
+        self.set_editor_open(not self.editor_open)
+
+    def set_editor_open(self, opened):
+        self.editor_open = opened
+        self.editor_slide.stop()
+        self.editor.setEnabled(opened)
+        self.editor.show()
+        if not motion_enabled() or not self.fan_scroll.isVisible():
+            self.finish_editor()
+            return
+        self.editor_slide.setStartValue(min(self.editor.maximumHeight(), self.editor.sizeHint().height()))
+        self.editor_slide.setEndValue(self.editor.sizeHint().height() if opened else 0)
+        self.editor_slide.start()
+
+    def draw_editor(self, height):
+        self.editor.setMaximumHeight(height)
+        if self.editor_open:
             self.editor.parentWidget().layout().activate()
-            self.fan_scroll.ensureWidgetVisible(self.editor)
+            self.fan_scroll.ensureWidgetVisible(self.editor, 0, 4)
+        self.update_editor_arrow()
+
+    def finish_editor(self):
+        if self.editor_open:
+            self.editor.setMaximumHeight(16777215)
+            self.editor.parentWidget().layout().activate()
+            self.fan_scroll.ensureWidgetVisible(self.editor, 0, 4)
+        else:
+            self.editor.hide()
+            self.editor.setMaximumHeight(0)
+        self.update_editor_arrow()
 
     def update_editor_arrow(self):
         pixmap = QPixmap(14, 14)
         pixmap.fill(Qt.GlobalColor.transparent)
-        opened = not self.editor.isHidden()
+        progress = min(1, self.editor.maximumHeight() / max(1, self.editor.sizeHint().height())) if self.editor else 0
         with QPainter(pixmap) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(QPen(QColor(self.theme_colors["text"]), 1.5,
                                 Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            y, tip = (9, 5) if opened else (5, 9)
-            painter.drawLine(QPointF(3, y), QPointF(7, tip))
-            painter.drawLine(QPointF(7, tip), QPointF(11, y))
+            painter.translate(7, 7)
+            painter.rotate(180 * progress)
+            painter.drawLine(QPointF(-4, -2), QPointF(0, 2))
+            painter.drawLine(QPointF(0, 2), QPointF(4, -2))
         self.editor_button.setIcon(QIcon(pixmap))
-        self.profile_button.setIcon(glyph_icon("disclosure", self.theme_colors["text"]))
 
     def build_editor(self, box):
         self.point_chip = ComboBox()
@@ -1061,8 +1151,13 @@ class Window(QWidget):
     def export_csv(self):
         path = dialog_file(self, "导出 CSV", "QDeck-history.csv", "CSV (*.csv)", save=True)
         if path:
-            self.run_io(lambda: self.history.export_csv(path, spreadsheet=True),
-                        lambda count: self.feedback.setText(f"已导出 {count} 条样本"))
+            def completed(counts):
+                total, pch = counts
+                message = f"已导出 {total} 条样本"
+                if total:
+                    message += f" · {pch} 条含南桥温度" if pch else " · 未取得南桥温度，该列留空"
+                self.feedback.setText(message)
+            self.run_io(lambda: self.history.export_csv_counts(path, spreadsheet=True), completed)
 
     def history_range(self, minutes):
         if minutes != self.cfg.get("ui", "chart_minutes", default=10):
@@ -1133,7 +1228,12 @@ class Window(QWidget):
                 detail.setText(f"风扇 {speed:.0f} RPM" if speed is not None else "风扇 —")
                 telemetry = [f"{frequency:.0f} MHz" if frequency is not None else "",
                              f"{power:.1f} W" if power is not None else ""]
-                secondary.setText("  ·  ".join(filter(None, telemetry)))
+                if name == "GPU" and latest.get("gpu_disabled"):
+                    secondary.setText("独显已禁用")
+                elif name == "GPU" and latest.get("light_gpu"):
+                    secondary.setText("精简采样")
+                else:
+                    secondary.setText("  ·  ".join(filter(None, telemetry)))
             self.update_usage(self.video_usage, latest.get("gpu_mem_used"), latest.get("gpu_mem_total"))
             show_system_fan = bool(self.ec and self.ec.native and self.ec.native.native_verified
                                    and self.device_profile.fan_count == 3)
@@ -1145,9 +1245,12 @@ class Window(QWidget):
             self.video_usage[0].setToolTip(f"显存频率 {vram_clock:.0f} MHz" if vram_clock is not None else "")
             self.last_sample = latest
         now = time.monotonic()
+        # Reuse the visible overview's clock. No polling while in the tray.
+        if now >= self.next_battery:
+            self.next_battery = now + 1
+            self.refresh_battery()
         if now >= self.last_details:
             self.last_details = now + 5
-            self.refresh_battery()
             drive = os.environ.get("SystemDrive", "C:")
             try:
                 disk = shutil.disk_usage(drive + os.sep)
@@ -1163,7 +1266,7 @@ class Window(QWidget):
         if self.active_page == OVERVIEW and self.isVisible():
             self.refresh_battery()
         else:
-            self.last_details = 0
+            self.next_battery = 0
 
     def refresh_battery(self):
         battery = qdeck_power.battery_status() or {}
@@ -1172,12 +1275,17 @@ class Window(QWidget):
         self.update_battery(battery)
 
     def update_battery(self, battery):
+        display = tuple(battery.get(key) for key in
+                        ("percent", "charging", "ac", "saver_on", "no_battery", "low", "critical"))
+        if display == getattr(self, "_last_battery_display", None):
+            return
+        self._last_battery_display = display
         self.battery_icon.set_battery(battery)
         if battery.get("no_battery"):
             self.device_values["battery"].setText("无电池")
             return
         percent = battery.get("percent")
-        parts = [f"{percent}%"] if percent is not None else []
+        parts = [f"{percent}%"] if percent is not None else ["电量未知"]
         if battery.get("charging"):
             parts.append("充电中")
         elif battery.get("ac") is True:
@@ -1205,7 +1313,9 @@ class Window(QWidget):
             latest = self.worker.latest
             if latest and not latest.get("ok"):
                 missing = [chip for chip in ("CPU", "GPU") if latest.get(chip.lower()) is None]
-                if missing:
+                if latest.get("gpu_disabled"):
+                    detail = "独显已禁用" + ("，CPU 温度暂无读数" if "CPU" in missing else "")
+                elif missing:
                     detail = f"{'、'.join(missing)} 温度暂无读数"
             self.status.setText(f"{status}  ·  {detail}")
             timestamp = self.worker.latest.get("time")
@@ -1263,6 +1373,11 @@ class Window(QWidget):
         self.update_ec_notice()
 
     def update_ec_notice(self):
+        if self.ec_dialog is not None and self.ec_dialog.isVisible():
+            self.seen_timeouts = self.acpi_timeouts
+        unread = self.acpi_timeouts - self.seen_timeouts
+        self.navigation.badge(self.nav.button(OVERVIEW), ("99+" if unread > 99 else str(unread)) if unread else "",
+                              f"{unread} 条新 EC 超时 · 打开 EC 诊断查看" if unread else "")
         failure = self.ec.last_probe_failure if self.ec else None
         fused = getattr(self.worker, "ec_fused", False)
         result = getattr(self.worker, "ec_fuse_result", None)
@@ -1303,6 +1418,8 @@ class Window(QWidget):
         self.ec_dialog.show()
         self.ec_dialog.raise_()
         self.ec_dialog.activateWindow()
+        self.seen_timeouts = self.acpi_timeouts
+        self.navigation.badge(self.nav.button(OVERVIEW), "", "")
         self.refresh_ec_summary()
 
     def tick(self):
@@ -1453,6 +1570,16 @@ class Window(QWidget):
         if self.worker:
             self.worker.history_only = True
         self.update_refresh_interval()
+        if self.tray and not self.quitting:
+            QTimer.singleShot(2000, self, self.release_hidden_surface)
+
+    def release_hidden_surface(self):
+        # Drop the native backing store, keeping widgets, edits and the tray alive.
+        if (self.quitting or not self.tray or self.isVisible() or not self.isHidden()
+                or not self.windowHandle() or QApplication.activeModalWidget()
+                or QApplication.activePopupWidget() or self.graphics_pending):
+            return
+        self.destroy()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -1462,6 +1589,7 @@ class Window(QWidget):
                 QTimer.singleShot(0, self, lambda: self.isMinimized() and self.minimize_to_tray())
 
     def reveal(self):
+        self.next_battery = 0
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.show()
         self.raise_()
@@ -1584,9 +1712,7 @@ class Window(QWidget):
         rail.setFixedWidth(8 * PAGE_INSET)
         rail.setWidgetResizable(True)
         rail.setWidget(side)
-        navigation = Navigation(vertical=True, subtle=True)
-        sidebar.addWidget(navigation, 1)
-        nav = QButtonGroup(navigation)
+        nav = QButtonGroup(side)
         scroll, main = scroll_page()
         self.setting_title = label("", "title")
         main.addWidget(self.setting_title)
@@ -1596,39 +1722,30 @@ class Window(QWidget):
         main.addStretch()
         self.setting_pages = {}
         self.setting_panel = None
-        sections = (
-            ("外观", (
-                ("显示与文字", self.display_settings),
-                ("主题与配色", self.theme_settings),
-                ("应用图标", self.icon_settings),
-            )),
-            ("风扇与电源", (
-                ("控制模式", self.control_settings),
-                ("性能联动", self.performance_settings),
-                ("采样与保护", self.timing_settings),
-                ("显卡模式", self.graphics_settings),
-            )),
-            ("快捷键", (("全局快捷键", self.hotkey_settings),)),
-            ("系统", (
-                ("开机自启", self.startup_settings),
-                ("数据与诊断", self.data_settings),
-                ("内存占用", self.memory_settings),
-                ("关于 QDeck", self.about_settings),
-            )),
-        )
+        builders = dict(display=self.display_settings, theme=self.theme_settings, icon=self.icon_settings,
+                        control=self.control_settings, power=self.performance_settings, sampling=self.timing_settings,
+                        graphics=self.graphics_settings, hotkeys=self.hotkey_settings, startup=self.startup_settings,
+                        data=self.data_settings, memory=self.memory_settings, about=self.about_settings)
+        self.sections = {}
+        self.setting_ids = {}
         self.setting_builders = []
-        for group, pages in sections:
-            navigation.buttons.addWidget(label(group, "settingGroup"))
-            for name, build_page in pages:
-                index = len(self.setting_builders)
-                self.setting_builders.append(build_page)
-                tab = button(name, lambda checked=False, i=index: self.select_setting(i))
-                tab.setProperty("side", True)
-                tab.setCheckable(True)
-                nav.addButton(tab, index)
-                navigation.buttons.addWidget(tab)
-                tab.toggled.connect(lambda checked, item=tab: navigation.select(item) if checked else None)
-        navigation.buttons.addStretch()
+        for index, entry in enumerate(DESKTOP["settings"]):
+            group = entry["group"]
+            if group not in self.sections:
+                section = self.sections[group] = Section(group, self.palette_colors)
+                section.last = index
+                section.header.clicked.connect(lambda checked, s=section:
+                                               self.select_setting(s.last) if checked else s.expand(False))
+                sidebar.addWidget(section)
+            section = self.sections[group]
+            self.setting_ids[entry["id"]] = index
+            self.setting_builders.append(builders[entry["id"]])
+            tab = button(entry["label"], lambda checked=False, i=index: self.select_setting(i))
+            tab.setProperty("side", True)
+            tab.setCheckable(True)
+            nav.addButton(tab, index)
+            section.items.buttons.addWidget(tab)
+        sidebar.addStretch()
         layout.addWidget(rail)
         layout.addWidget(scroll, 1)
         self.setting_nav = nav
@@ -1637,11 +1754,16 @@ class Window(QWidget):
         return page
 
     def select_setting(self, index):
+        target = self.sections[DESKTOP["settings"][index]["group"]]
+        target.last = index
+        for section in self.sections.values():
+            section.expand(section is target)
+        tab = self.setting_nav.button(index)
+        tab.setChecked(True)
+        target.items.select(tab)
         previous = self.setting_panel
         if previous is not None and previous is self.setting_pages.get(index):
             return
-        tab = self.setting_nav.button(index)
-        tab.setChecked(True)
         self.setting_title.setText(tab.text())
         if previous is not None:
             previous.hide()
@@ -1757,6 +1879,13 @@ class Window(QWidget):
         motion.setChecked(motion_enabled())
         motion.toggled.connect(self.set_motion)
         setting_row(box, "界面动效", motion)
+        zoom = Switch()
+        zoom.setAccessibleName("悬浮导航放大")
+        zoom.setChecked(self.navigation.zoom_enabled)
+        zoom.setEnabled(motion_enabled())
+        motion.toggled.connect(zoom.setEnabled)
+        zoom.toggled.connect(self.set_zoom)
+        setting_row(box, "悬浮导航放大", zoom)
         setting_row(box, "自定义配色", button("强调色", lambda: self.edit_color("accent", "accent")),
                     button("页面底色", lambda: self.edit_color("bg", "bg")),
                     button("卡片底色", lambda: self.edit_color("card", "card")), last=True)
@@ -1765,6 +1894,21 @@ class Window(QWidget):
     def set_motion(self, enabled):
         QApplication.instance().setProperty("qdeckMotion", enabled)
         self.cfg.set(enabled, "ui", "animations")
+        if not enabled:
+            self.navigation.reset_zoom()
+            for nav in self.findChildren(Navigation):
+                nav.animation.stop()
+                nav._sync_indicator()
+            if hasattr(self, "battery_icon"):
+                self.battery_icon.settle()
+            if hasattr(self, "editor_slide") and self.editor_slide.state() == QVariantAnimation.State.Running:
+                self.editor_slide.stop()
+                self.finish_editor()
+
+    def set_zoom(self, enabled):
+        self.navigation.zoom_enabled = enabled
+        self.navigation.reset_zoom()
+        self.cfg.set(enabled, "ui", "dock_zoom")
 
     def edit_color(self, key, token):
         selected = dialog_color(self, QColor(self.theme_colors[token]))
@@ -1778,20 +1922,27 @@ class Window(QWidget):
         self.icon_preview = QLabel()
         self.icon_preview.setPixmap(self.app_icon().pixmap(48, 48))
         row(box, self.icon_preview, button("更换图标…", self.choose_icon),
+            button("经典图标", self.use_classic_icon),
             button("恢复默认", self.reset_icon))
         return frame
+
+    def use_classic_icon(self):
+        self.cfg.set(True, "ui", "classic_icon")
+        self.refresh_icon()
 
     def choose_icon(self):
         source = dialog_file(self, "更换图标", "", "图片 (*.png *.jpg *.jpeg *.ico)")
         if not source:
             return
         if qdeck_windows.make_icon_from_image(source, qdeck_data.custom_icon_path()):
+            self.cfg.set(False, "ui", "classic_icon")
             self.refresh_icon()
         else:
             self.feedback.setText("图标无法打开")
 
     def reset_icon(self):
         Path(qdeck_data.custom_icon_path()).unlink(missing_ok=True)
+        self.cfg.set(False, "ui", "classic_icon", save=False)
         self.cfg.set(True, "ui", "qt_default_icon")
         self.refresh_icon()
 
@@ -1832,6 +1983,7 @@ class Window(QWidget):
     def fan_control_state(self):
         available = bool(self.ec and self.worker and self.worker.running and self.device_profile.has_fan_control
                          and not self.options.dry_run and not self.fan_restore_pending
+                         and not self.worker.latest.get("gpu_disabled")
                          and self.fan_restore_confirmed and self.ec.can_control)
         return available, available and not self.ec.dry_run
 
@@ -1855,6 +2007,8 @@ class Window(QWidget):
                 text = "当前会话仅监控。"
             elif self.ec is None:
                 text = "正在检查风扇控制通道…"
+            elif self.worker and self.worker.latest.get("gpu_disabled"):
+                text = "独显已禁用，缺少独显温度，双风扇曲线已暂停。"
             elif available and self.device_profile.requires_session_arm:
                 text = "通道已就绪。每次启动后均可手动启用跟随曲线。"
             else:
@@ -2136,7 +2290,7 @@ class Window(QWidget):
 
     def current_performance(self):
         if self.options.sim or self.options.benchmark:
-            return ""
+            return getattr(self, "sim_performance", "PowerSaving")
         guid = qdeck_windows.active_power_scheme().lower().strip("{}")
         self.standalone_power = guid in qdeck_windows.QDECK_POWER_GUIDS.values()
         return qdeck_windows.perf_mode_of_scheme(guid)
@@ -2146,8 +2300,11 @@ class Window(QWidget):
             return
         for value, choice in self.performance_buttons.items():
             choice.setChecked(value == key)
+        self.performance_navigation.select(self.performance_buttons.get(key))
         info = qdeck_windows.PERF_MODE_INFO.get(key)
         origin = "QDeck 电源方案" if getattr(self, "standalone_power", False) else "当前电源方案"
+        if self.options.sim or self.options.benchmark:
+            origin = "模拟档位"
         self.performance_text.setText(f"{origin} · {info[0]}" if info else "当前使用其他电源方案")
 
     def firmware_backend(self):
@@ -2165,7 +2322,9 @@ class Window(QWidget):
         if self.quitting or self.performance_pending or self.graphics_pending:
             return
         if self.options.sim or self.options.benchmark:
-            MessageDialog.information(self, "性能模式", "当前会话无法切换系统性能模式。")
+            if key in qdeck_windows.PERF_MODE_INFO:
+                self.sim_performance = key
+                self.show_performance(key)
             return
         name = qdeck_windows.PERF_MODE_INFO[key][0]
         if key == current:
@@ -2195,6 +2354,7 @@ class Window(QWidget):
         ok, detail = qdeck_windows.activate_performance(key)
         if not ok:
             return False, detail
+        qdeck_data.Log.write(f"[perfmode] Windows={key} firmware_requested={source is not None}")
         if source is None:
             return True, ""
         cancelled = "电源方案已切换。运行状态已变化，固件功耗联动已取消。"
@@ -2202,14 +2362,18 @@ class Window(QWidget):
             return True, cancelled
         if (source.support_new_power_mode() or 0) < 262:
             return True, "电源方案已切换。当前固件不支持 EC 功耗联动。"
+        if self.current_performance() != key:
+            return True, "电源方案已被更改，已取消固件功耗联动。"
         if self.firmware_backend() is not source or (needs_ac and qdeck_windows.on_battery()):
             return True, cancelled
         number = qdeck_windows.PERF_EC_MODE[key]
         ok, detail = source.set_power_mode(number)
         if not ok:
             return True, f"电源方案已切换。EC 功耗联动失败。\n{detail}"
+        if self.current_performance() != key:
+            return True, "固件已读回，但电源方案再次变化，未更新原厂恢复档位。"
         if not qdeck_windows.set_control_center_mode(number):
-            return True, "已读回固件功耗档位。ControlCenter 未能保存该档位，可能恢复原设置。"
+            return True, "固件档位已读回。原厂恢复档位同步失败，重新插电后可能回到原设置。"
         return True, ""
 
     def performance_finished(self, result, name, manual, firmware):
@@ -2247,6 +2411,8 @@ class Window(QWidget):
                 target, self.previous_scheme = self.previous_scheme, ""
                 self.apply_performance(target, manual=False)
         before, self.previous_perf = self.previous_perf, scheme
+        if before is not None and before != scheme:
+            qdeck_data.Log.write(f"[perfmode] Windows {before} -> {scheme} AC={ac}")
         info = qdeck_windows.PERF_MODE_INFO.get(scheme)
         if before is not None and scheme != before and info and cfg.get("enabled") and cfg.get("auto_fan"):
             mode = cfg.get("map", {}).get(scheme, info[2])
@@ -2740,12 +2906,22 @@ class Window(QWidget):
         hint = label("整理后，程序需要的内存页会按需重新载入。", "muted")
         hint.setWordWrap(True)
         box.addWidget(hint)
+        box.addWidget(self.config_switch("mem", "light_gpu", "精简独显采样"))
+        note = label("保留温度和风扇转速，暂停独显频率、功耗、利用率和显存采集。"
+                     "下次采样生效。若已加载 NVIDIA 监控库，退出并重新打开 QDeck 后可释放更多内存。", "muted")
+        note.setWordWrap(True)
+        box.addWidget(note)
         return frame
 
     def refresh_process_memory(self):
-        working_set, private_commit = qdeck_diagnostics.process_memory_mb()
-        self.process_memory.setText(f"工作集  {working_set:.1f} MiB\n私有提交  {private_commit:.1f} MiB"
-                                    if working_set else "暂时无法读取进程占用")
+        try:
+            main, worker, private = qdeck_diagnostics.memory_breakdown_mb()
+        except OSError:
+            self.process_memory.setText("暂时无法读取进程占用")
+            return
+        self.process_memory.setText(f"工作集  {main + worker:.1f} MiB\n"
+                                    f"主进程  {main:.1f} MiB  ·  采样进程  {worker:.1f} MiB\n"
+                                    f"私有提交  {private:.1f} MiB")
 
     def trim_memory_now(self):
         def completed(result):
@@ -2842,7 +3018,7 @@ class Window(QWidget):
         for title, description in (
             ("风扇调度", "「设置 → 控制模式」可切换只读监控和跟随曲线。支持情况以设备详情为准。"),
             ("曲线编辑", "在「风扇 → 自定义模式」拖动控制点。单击空白处添加，右键删除。"),
-            ("历史采样", "「历史」显示所选时段的温度范围和风扇百分比。CSV 导出本次运行保留的样本。"),
+            ("历史采样", "「历史」显示所选时段的温度范围和风扇百分比。CSV 导出本次运行保留的样本。南桥（PCH）温度仅在传感器明确标识时记录，缺失时留空。"),
             ("EC 事件", "「概览 → EC 诊断 → 温控回放」可查看 ACPI 事件前后各 15 秒内的采样。"),
         ):
             frame, box = card(title)

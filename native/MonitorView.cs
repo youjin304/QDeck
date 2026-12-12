@@ -11,7 +11,7 @@ namespace QDeck.Desktop
         private float scale;
         private Font normal, small, headline, metric, number;
         private Button overview, timeline, theme, export;
-        private Color ink, muted, accent, surface, ground, line, blue, orange;
+        private Color ink, muted, accent, surface, ground, line, cpuColor, gpuColor;
         private int Px(float n) { return (int)Math.Round(n * scale); }
         private int WidthUnits { get { return (int)(ClientSize.Width / scale); } }
         private int HeightUnits { get { return (int)(ClientSize.Height / scale); } }
@@ -30,8 +30,8 @@ namespace QDeck.Desktop
             number = new Font("Consolas", 10.5f);
             ClientSize = new Size(Px(974), Px(580));
             MinimumSize = SizeFromClientSize(new Size(Px(770), Px(520)));
-            overview = ActionButton("概览", 138, delegate { SelectPage(false); });
-            timeline = ActionButton("历史", 220, delegate { SelectPage(true); });
+            overview = ActionButton(DesktopStyle.Overview, 138, delegate { SelectPage(false); });
+            timeline = ActionButton(DesktopStyle.History, 220, delegate { SelectPage(true); });
             theme = ActionButton("深色", WidthUnits - 100, delegate { ToggleTheme(); });
             theme.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         }
@@ -55,19 +55,18 @@ namespace QDeck.Desktop
             SelectPage(history);
         }
 
-        private static Color Rgb(int color) { return Color.FromArgb(color | unchecked((int)0xff000000)); }
         private void SelectPage(bool showHistory)
         {
             history = showHistory;
             overviewVisible = Visible && !history && WindowState != FormWindowState.Minimized;
-            ground = Rgb(dark ? 0x10191C : 0xEFF3F3);
-            surface = Rgb(dark ? 0x1C292D : 0xFFFFFF);
-            ink = Rgb(dark ? 0xF1F7F6 : 0x122F33);
-            muted = Rgb(dark ? 0xA6BEBD : 0x52696A);
-            accent = Rgb(dark ? 0x80DECE : 0x086B60);
-            line = Rgb(dark ? 0x304245 : 0xE3ECEA);
-            blue = Rgb(dark ? 0x8BB9FF : 0x245FAA);
-            orange = Rgb(dark ? 0xFFB38B : 0xB4491A);
+            ground = DesktopStyle.Bg(dark);
+            surface = DesktopStyle.Card(dark);
+            ink = DesktopStyle.Text(dark);
+            muted = DesktopStyle.Muted(dark);
+            accent = DesktopStyle.Accent(dark);
+            line = DesktopStyle.Line(dark);
+            cpuColor = DesktopStyle.Cpu(dark);
+            gpuColor = DesktopStyle.Gpu(dark);
             BackColor = ground;
             if (history && export == null)
             {
@@ -78,7 +77,7 @@ namespace QDeck.Desktop
             {
                 bool selected = button == (history ? timeline : overview);
                 button.BackColor = selected ? accent : surface;
-                button.ForeColor = selected ? surface : ink;
+                button.ForeColor = selected ? DesktopStyle.OnAccent(dark) : ink;
                 button.FlatAppearance.MouseOverBackColor = selected ? accent : line;
             }
             if (export != null) export.Visible = history;
@@ -192,13 +191,13 @@ namespace QDeck.Desktop
             if (!history)
             {
                 int column = (w-76)/3, x = 24 + (column+14)*2;
-                Temperature(g, 24, column, "CPU", blue, data.Cpu, data.CpuMhz, data.CpuPower);
-                Temperature(g, 38+column, column, "GPU", orange, data.Gpu, data.GpuCoreMhz, data.GpuPower);
+                Temperature(g, 24, column, "CPU", cpuColor, data.Cpu, data.CpuMhz, data.CpuPower);
+                Temperature(g, 38+column, column, "GPU", gpuColor, data.Gpu, data.GpuCoreMhz, data.GpuPower);
                 Surface(g, x, 135, w-24-x, 148);
                 int bar = w-64-x;
                 MemoryBar(g, x+20, 155, bar, "内存", data.RamUsed, data.RamTotal, accent);
                 MemoryBar(g, x+20, 219, bar, "显存", data.GpuMemoryUsed / 1073741824.0,
-                          data.GpuMemoryTotal / 1073741824.0, orange);
+                          data.GpuMemoryTotal / 1073741824.0, gpuColor);
             }
             Plot(g, history ? 135 : 298, w, h-50);
             Label(g, failed ? "采样失败，等待重试" : "模拟温度   ·   每 5 秒采样   ·   未连接 EC",
@@ -223,8 +222,8 @@ namespace QDeck.Desktop
                 Label(g, string.Format("峰值   CPU  {0:F1} °C     GPU  {1:F1} °C", cpuMax, gpuMax),
                       small, muted, 190, top+14, w-410);
             }
-            Box(g, right-146, top+22, 16, 6, blue, 3);
-            Box(g, right-64, top+22, 16, 6, orange, 3);
+            Box(g, right-146, top+22, 16, 6, cpuColor, 3);
+            Box(g, right-64, top+22, 16, 6, gpuColor, 3);
             Label(g, "CPU", normal, ink, right-123, top+13, 48);
             Label(g, "GPU", normal, ink, right-41, top+13, 48);
             using (var pen = new Pen(line, scale))
@@ -253,7 +252,7 @@ namespace QDeck.Desktop
         private void DrawSeries(Graphics g, int left, int right, int y0, int y1, DateTime start,
                                 double duration, bool cpu)
         {
-            Color color = cpu ? blue : orange;
+            Color color = cpu ? cpuColor : gpuColor;
             Point? previous = null;
             double last = -1;
             using (var pen = new Pen(color, 2*scale))

@@ -1,5 +1,6 @@
 """Build the managed Windows components with the system .NET Framework compiler."""
 
+import json
 import os
 import shutil
 from pathlib import Path
@@ -37,16 +38,47 @@ def build_mux(output_dir, *, force=False):
 
 def build_sampling(output_dir, *, force=False):
     native = Path(__file__).resolve().parent
-    sources = [native / name for name in ("Sampling.cs", "CpuMetrics.cs", "GpuMetrics.cs", "HardwareMonitor.cs",
+    sources = [native / name for name in ("Sampling.cs", "CpuMetrics.cs", "GpuMetrics.cs", "HardwareMonitor.cs", "Chipset.cs",
                                           "SamplingHost.cs", "StartupTray.cs", "FirmwareReader.cs",
                                           "DisplaySwitch.cs", "WindowsDisplayIo.cs")]
     references = ["System.Management.dll", native.parent / "data/LibreHardwareMonitorLib.dll"]
     # The parent supplies both pipes. Do not allocate a Windows console for them.
-    executable = _compile(Path(output_dir) / "QDeck.Sampling.exe", sources, references, force, kind="winexe")
+    target = Path(output_dir) / "QDeck.Sampling.exe"
+    try:
+        executable = _compile(target, sources, references, force, kind="winexe")
+    except PermissionError as error:
+        # A running source checkout can still own the prior pipe protocol.
+        # Never replace its process, and never reuse the old binary for new code.
+        if force or not target.is_file() or not error.filename2 or Path(error.filename2) != target:
+            raise
+        alternate = target.parent / "next" / target.name
+        executable = _compile(alternate, sources, references, False, kind="winexe")
     dependency = executable.with_name(references[1].name)
     if not dependency.exists() or dependency.stat().st_mtime_ns != references[1].stat().st_mtime_ns:
         shutil.copy2(references[1], dependency)
     return executable
+
+
+def _desktop_style(native, output_dir):
+    """Share the Qt palette and page names without shipping a JSON runtime."""
+    spec = json.loads((native.parent / "data/desktop.json").read_text(encoding="utf-8"))
+    if spec["schema"] != 1:
+        raise ValueError("Unsupported desktop schema")
+    labels = {page["id"]: page["label"] for page in spec["pages"]}
+    lines = ["using System.Drawing;", "namespace QDeck.Desktop { internal static class DesktopStyle {"]
+    for page in ("overview", "history"):
+        lines.append(f"internal const string {page.title()} = {json.dumps(labels[page])};")
+    for key in ("bg", "card", "text", "muted", "accent", "on_accent", "line", "cpu", "gpu"):
+        name = key.title().replace("_", "")
+        dark, light = (int(spec["themes"][mode][key][1:], 16) for mode in ("dark", "light"))
+        lines.append(f"internal static Color {name}(bool dark) {{ return Color.FromArgb("
+                     f"unchecked((int)0xff000000) | (dark ? 0x{dark:06x} : 0x{light:06x})); }}")
+    path = Path(output_dir) / "DesktopStyle.g.cs"
+    code = "\n".join([*lines, "} }", ""])
+    if not path.exists() or path.read_text(encoding="utf-8") != code:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code, encoding="utf-8")
+    return path
 
 
 def build_monitor(output_dir, *, force=False):
@@ -54,6 +86,7 @@ def build_monitor(output_dir, *, force=False):
     native = Path(__file__).resolve().parent
     sources = [native / name for name in ("Sampling.cs", "CpuMetrics.cs", "GpuMetrics.cs",
                                           "StartupTray.cs", "Monitor.cs", "MonitorView.cs")]
+    sources.append(_desktop_style(native, output_dir))
     icon = native.parent / "data/qdeck-shell.ico"
     return _compile(Path(output_dir) / "QDeck.Monitor.exe", sources,
                     ["System.Management.dll", "System.Drawing.dll", "System.Windows.Forms.dll"],

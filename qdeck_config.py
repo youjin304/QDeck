@@ -17,6 +17,7 @@ CONFIG_VERSION = 6
 DEFAULT_CONFIG: dict = {
     "version": CONFIG_VERSION,
     "window": {"geometry": "", "zoomed": False},
+    "mem": {"trim_on_start": False, "light_gpu": False},
     #: 温度显示单位：C = 摄氏度（默认），F = 华氏度。
     #: 内部计算与存储永远是摄氏度，只有显示和输入时才换算。
     "temp_unit": "C",
@@ -301,6 +302,11 @@ class ConfigStore:
         d["ui"]["chart_minutes"] = max(2, min(120, int(d["ui"].get("chart_minutes", 10) or 10)))
         # 字体目录：只收字符串，路径有效性在 configured_fonts_dir() 里判断
         d["font_dir"] = str(d.get("font_dir", "") or "").strip()
+        memory = d.get("mem")
+        if not isinstance(memory, dict):
+            memory = d["mem"] = {}
+        for key in DEFAULT_CONFIG["mem"]:
+            memory[key] = memory.get(key) is True
         # 按键屏蔽：只留已知的项，值统一成 bool
         k = d.setdefault("keys", {})
         if not isinstance(k, dict):

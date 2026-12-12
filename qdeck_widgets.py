@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 import qdeck_config
 import qdeck_data
 import qdeck_windows
+from qdeck_desktop import DESKTOP
 
 
 GRID = 4
@@ -25,18 +26,8 @@ PAGE_INSET = 6 * GRID
 UI_FONT = "Microsoft YaHei UI"
 NUMERIC_FONT = "Consolas"
 
-PALETTES = {
-    "light": ("#f0f2f3", "#ffffff", "#e9eeed", "#162321", "#505d5b",
-              "#d6dedc", "#12665c", "#ffffff", "#12665c", "#4d6461", "#97451f"),
-    "dark": ("#151a1b", "#202728", "#2b3535", "#edf2f1", "#afbfbb",
-             "#3a4847", "#79cfbc", "#132321", "#79cfbc", "#b8c6c3", "#ffc19e"),
-}
-TOKENS = ("bg", "card", "soft", "text", "muted", "line", "accent", "on_accent",
-          "cpu", "gpu", "warning")
-
-
 def colors(mode):
-    return dict(zip(TOKENS, PALETTES[mode]))
+    return DESKTOP["themes"][mode].copy()
 
 
 def stylesheet(c, family="", scale=1):
@@ -66,25 +57,27 @@ def stylesheet(c, family="", scale=1):
     QPushButton:hover, QToolButton:hover, QComboBox:hover {{ background: {line}; }}
     QPushButton:pressed, QToolButton:pressed {{ background: {line}; }}
     QPushButton:checked, QToolButton:checked {{ background: {line}; color: {accent}; }}
-    QPushButton[nav="true"] {{
-        background: transparent; border-color: transparent; border-radius: 12px; font-weight: 600;
-    }}
-    QPushButton[nav="true"]:hover {{ background: {card}; }}
-    QPushButton[nav="true"]:checked {{
-        color: {on_accent}; background: transparent; border-color: transparent;
-    }}
+    QFrame[surface="dock"] {{ background: {card}; border: 1px solid {line}; border-radius: 23px; }}
+    QWidget[dockTile="true"] {{ background: transparent; font-weight: 600; }}
+    QPushButton[groupHeader="true"] {{ background: transparent; color: {muted}; text-align: left;
+        font-weight: 600; padding: 6px; }}
+    QPushButton[groupHeader="true"]:hover {{ color: {accent}; }}
+    QPushButton[search="true"] {{ color: {muted}; text-align: left; }}
     QWidget[motionNavigation="true"] {{ background: transparent; }}
-    QFrame[navSelection="true"] {{ background: {accent}; border: 0; border-radius: 12px; }}
-    QFrame[sectionSelection="true"] {{ background: {soft}; border: 0; border-radius: 8px; }}
+    QWidget[modeTrack="true"] {{ background: {soft}; border-radius: 9px; }}
+    QFrame[navSelection="true"] {{ background: {selection}; border: 0; border-radius: 16px; }}
+    QFrame[sectionSelection="true"] {{ background: {selection}; border: 0; border-radius: 8px; }}
     QFrame[railSelection="true"] {{ background: {card}; border: 0; border-radius: 8px; }}
     QPushButton[side="true"] {{ text-align: left; background: transparent; border-color: transparent; }}
     QPushButton[side="true"]:hover {{ background: {card}; }}
     QPushButton[side="true"]:checked {{ font-weight: 700; color: {accent}; background: transparent;
         border-left: 3px solid {accent}; padding-left: 8px; }}
     QPushButton[segment="true"] {{ background: transparent; border-color: transparent; font-weight: 600; }}
-    QPushButton[segment="true"]:hover {{ background: {soft}; }}
+    QPushButton[segment="true"]:hover {{ color: {accent}; background: transparent; }}
     QPushButton[segment="true"]:checked {{ color: {accent}; background: transparent; }}
-    QPushButton[segment="true"]:focus {{ border-color: {accent}; }}
+    QPushButton[segment="true"]:focus {{ border-color: transparent; }}
+    QPushButton[segment="true"]:disabled {{ background: transparent; color: {muted}; border-color: transparent; }}
+    QPushButton[segment="true"]:checked:disabled {{ color: {accent}; }}
     QPushButton[peripheralAction="true"] {{ background: transparent; border: 1px solid transparent;
         border-radius: 10px; min-height: 58px; padding: 6px; }}
     QPushButton[peripheralAction="true"]:hover {{ background: {soft}; }}
@@ -112,10 +105,11 @@ def stylesheet(c, family="", scale=1):
     }}
     QComboBox QAbstractItemView, QListWidget, QPlainTextEdit {{
         background: {soft}; color: {text}; border: 0; border-radius: 8px;
-        selection-background-color: {soft}; selection-color: {text};
+        selection-background-color: {selection}; selection-color: {text};
         outline: 0; padding: 4px;
     }}
     QListWidget::item {{ padding: 6px; }}
+    QListWidget::item:selected {{ color: {accent}; background: {selection}; border-radius: 6px; }}
     QTreeWidget[deviceTable="true"] {{ background: {card}; border: 0;
         alternate-background-color: {soft}; }}
     QTreeWidget[deviceTable="true"] QHeaderView::section {{ background: {soft}; color: {text};
@@ -143,8 +137,57 @@ def stylesheet(c, family="", scale=1):
                metric_size=round(29 * scale))
 
 
+class ActionButton(QPushButton):
+    """Small local feedback. Hardware choices change only on readback."""
+    confirmed_only = False
+    feedback = None
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.pressed.connect(self._press)
+
+    def nextCheckState(self):
+        if not self.confirmed_only:
+            super().nextCheckState()
+
+    def _press(self):
+        if not self.isVisible() or not motion_enabled() or (self.property("segment") and not self.confirmed_only):
+            return
+        if self.feedback is None:
+            self.feedback = QVariantAnimation(self)
+            self.feedback.setDuration(DESKTOP["motion"]["feedbackMs"])
+            self.feedback.setStartValue(1.)
+            self.feedback.setEndValue(0.)
+            self.feedback.valueChanged.connect(self._redraw)
+        self.feedback.stop()
+        self.feedback.start()
+
+    def _redraw(self, _):
+        self.update()
+
+    def hideEvent(self, event):
+        if self.feedback:
+            self.feedback.setCurrentTime(self.feedback.duration())
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        keyboard = (self.hasFocus() and self.property("segment") and
+                    self.window().testAttribute(Qt.WidgetAttribute.WA_KeyboardFocusChange))
+        pulse = self.feedback.currentValue() if self.feedback and motion_enabled() else 0
+        if not (pulse or keyboard):
+            return
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            ink = self.palette().highlight().color()
+            painter.setPen(QPen(ink, 1.5) if keyboard else Qt.PenStyle.NoPen)
+            ink.setAlpha(round((18 if self.property("segment") else 40) * pulse))
+            painter.setBrush(ink)
+            painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 7, 7)
+
+
 def button(text, action, *, primary=False, icon=None):
-    widget = QPushButton(text)
+    widget = ActionButton(text)
     widget.clicked.connect(action)
     if primary:
         widget.setProperty("primary", True)
@@ -185,9 +228,7 @@ def card(title=""):
 
 
 def setting_row(parent, title, *controls, last=False):
-    item = QWidget()
-    item.setProperty("settingRow", True)
-    layout = QHBoxLayout(item)
+    layout = QHBoxLayout()
     layout.setContentsMargins(0, GRID, 0, 0 if last else GRID)
     layout.setSpacing(GAP)
     caption = label(title)
@@ -196,8 +237,7 @@ def setting_row(parent, title, *controls, last=False):
     layout.addWidget(caption, 1)
     for control in controls:
         layout.addWidget(control)
-    parent.addWidget(item)
-    return item
+    parent.addLayout(layout)
 
 
 def motion_enabled():
@@ -231,6 +271,18 @@ class AnimatedMenu(QMenu):
             self.setWindowOpacity(1.0)
 
 
+class Selection(QFrame):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.property("sectionSelection"):
+            with QPainter(self) as painter:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self.palette().highlight())
+                width = min(36, self.width() * .34)
+                painter.drawRoundedRect(QRectF((self.width()-width)/2, self.height()-3, width, 2.5), 1.25, 1.25)
+
+
 class Navigation(QWidget):
     def __init__(self, *, vertical=False, subtle=False):
         super().__init__()
@@ -239,29 +291,40 @@ class Navigation(QWidget):
         self.buttons.setContentsMargins(0, 0, 0, 0)
         self.buttons.setSpacing(4)
         self.selected = None
-        self.indicator = QFrame(self)
+        self.indicator = Selection(self)
         self.indicator.setProperty("railSelection" if vertical else "sectionSelection" if subtle else "navSelection", True)
         self.indicator.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.indicator.hide()
         self.animation = QPropertyAnimation(self.indicator, b"geometry", self)
-        self.animation.setDuration(190)
-        self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.animation.setDuration(DESKTOP["motion"]["segmentMs" if subtle else "selectMs"])
+        self.animation.setEasingCurve(QEasingCurve.Type.InOutQuad if subtle else QEasingCurve.Type.OutCubic)
+
+    def set_mode_track(self):
+        self.setProperty("modeTrack", True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.buttons.setContentsMargins(3, 3, 3, 3)
 
     def select(self, button):
-        if self.selected is button and self.indicator.geometry() == button.geometry():
+        if self.selected is button:
+            # A second status refresh must not restart a transition already in flight.
+            if button is not None and self.isVisible():
+                self._sync_indicator()
             return
-        previous = self.selected
-        if previous is not button:
-            if previous is not None:
-                previous.removeEventFilter(self)
-            button.installEventFilter(self)
+        if self.selected is not None:
+            self.selected.removeEventFilter(self)
         self.selected = button
         self.animation.stop()
+        if button is None:
+            self.indicator.hide()
+            return
+        button.installEventFilter(self)
         if not self.isVisible():
             return
         geometry = button.geometry()
-        if self.indicator.isVisible() and motion_enabled():
-            self.animation.setStartValue(self.indicator.geometry())
+        if motion_enabled():
+            inset = geometry.width() // 3
+            start = self.indicator.geometry() if self.indicator.isVisible() else geometry.adjusted(inset, 0, -inset, 0)
+            self.animation.setStartValue(start)
             self.animation.setEndValue(geometry)
             self.animation.start()
         else:
@@ -282,6 +345,10 @@ class Navigation(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._sync_indicator()
+
+    def hideEvent(self, event):
+        self.animation.stop()
+        super().hideEvent(event)
 
     def eventFilter(self, watched, event):
         if watched is self.selected and self.isVisible() and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
@@ -383,7 +450,7 @@ def stroke(painter, coords):
 def draw_glyph(painter, name, ink):
     painter.setPen(QPen(QColor(ink), 1.8, Qt.PenStyle.SolidLine,
                         Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    for coords in GLYPHS[name]:
+    for coords in GLYPHS.get(name, ()):
         stroke(painter, coords)
     if name == "gpu":
         painter.drawEllipse(QRectF(6.5, 8, 6, 6))
@@ -391,6 +458,9 @@ def draw_glyph(painter, name, ink):
         painter.drawRoundedRect(QRectF(3, 13, 18, 6), 1.3, 1.3)
     if name == "ec":
         painter.drawRoundedRect(QRectF(2.5, 4, 19, 16), 2.5, 2.5)
+    if name == "search":
+        painter.drawEllipse(QRectF(3, 3, 14, 14))
+        stroke(painter, (15, 15, 21, 21))
     if name == "keyboard":
         painter.drawRoundedRect(QRectF(2.5, 6, 19, 12), 2.5, 2.5)
 
@@ -405,7 +475,7 @@ def glyph_icon(name, ink):
     return QIcon(pixmap)
 
 
-class PeripheralControl(QPushButton):
+class PeripheralControl(ActionButton):
     def __init__(self, name, caption, *, settings=False):
         super().__init__()
         self.name = name
@@ -473,6 +543,17 @@ class LightingPreview(QWidget):
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self.update)
         self.art_dir = Path(qdeck_data.resource_dir(), "data", "lighting")
+        self.board = board
+        groups = bool(zones & self.KEYBOARD_ZONES) + len(zones & {7, 8})
+        self.setFixedHeight(336 if groups > 1 else 206)
+        self.setAccessibleName("键盘、顶盖和尾灯的灯区颜色示意")
+        self.setProperty("settingRow", True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def load_art(self):
+        if self.parts:
+            return
+        zones = self.zone_colors.keys()
         if zones & self.KEYBOARD_ZONES:
             single = zones & self.KEYBOARD_ZONES == {3}
             self.add_view("键盘背光" if single else "键盘三区", 520, "keyboard",
@@ -482,19 +563,13 @@ class LightingPreview(QWidget):
                 with QPainter(mask) as painter:
                     for side in ("mid", "right"):
                         painter.drawPixmap(0, 0, QPixmap(str(self.art_dir / f"keyboard-{side}.png")))
-                self.layers.pop(3, None)
-                self.tint_zone(3)
         if 8 in zones:
-            if board == "NLZD":
+            if self.board == "NLZD":
                 self.add_view("顶盖 Logo", 218, "zero-cover", {8: "zero-cover-logo"})
             else:
                 self.add_view("Logo 灯", 180, None, {8: "logo"}, inset=42)
         if 7 in zones:
             self.add_view("尾灯", 208, "zero-rear", {7: "zero-rear-lightbar"})
-        self.setFixedHeight(336 if len(self.parts) > 1 else 206)
-        self.setAccessibleName("键盘、顶盖和尾灯的灯区颜色示意")
-        self.setProperty("settingRow", True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def add_view(self, title, width, image, masks, *, inset=12):
         base = QPixmap(str(self.art_dir / (image + ".png"))) if image is not None else None
@@ -508,7 +583,6 @@ class LightingPreview(QWidget):
                     painter.fillRect(base.rect(), QColor("#596562"))
             if base is not None and not mask.isNull() and mask.size() == base.size():
                 self.masks[zone] = mask
-                self.tint_zone(zone)
         self.parts.append((title, width, inset, base if base is not None else QPixmap(), zones))
 
     def tint_zone(self, zone, color=None):
@@ -567,10 +641,14 @@ class LightingPreview(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.load_art()
         self.refresh_animation()
 
     def hideEvent(self, event):
         self.timer.stop()
+        self.parts.clear()
+        self.layers.clear()
+        self.masks.clear()
         super().hideEvent(event)
 
     def paint_lights(self, painter, art, source, zones):
@@ -668,60 +746,121 @@ class OverviewIcon(QWidget):
     def __init__(self, name, palette, *, large=False):
         super().__init__()
         self.name, self.palette_colors = name, palette
-        self.battery = {}
         size = 28 if large else 24
         self.setFixedSize(size, size)
 
-    def set_battery(self, status):
-        state = {key: status.get(key) for key in
-                 ("percent", "charging", "saver_on", "no_battery", "low", "critical")}
-        if state != self.battery:
-            self.battery = state
-            self.update()
-
     def paintEvent(self, event):
-        colors = self.palette_colors()
-        surface = QColor(colors["card"])
-        state = self.battery
-        alert = self.name == "battery" and (state.get("critical") or state.get("low"))
-        ink = QColor(colors["warning" if alert else "muted"])
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            size = 24 if self.name == "battery" else 20
-            offset = (self.width() - size) / 2
+            offset = (self.width() - 20) / 2
             painter.translate(offset, offset)
-            painter.scale(size / 24, size / 24)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            if self.name == "battery":
-                self.draw_battery(painter, ink, surface)
-            else:
-                draw_glyph(painter, self.name, ink)
+            painter.scale(20 / 24, 20 / 24)
+            draw_glyph(painter, self.name, self.palette_colors()["muted"])
 
-    def draw_battery(self, painter, ink, surface):
-        painter.setPen(QPen(ink, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawRoundedRect(QRectF(1.4, 6, 18.5, 12), 2.6, 2.6)
-        painter.drawLine(QPointF(22.2, 10), QPointF(22.2, 14))
-        percent = self.battery.get("percent")
-        if percent:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(ink)
-            painter.drawRoundedRect(QRectF(3.7, 8.3, 13.9 * percent / 100, 7.4), 1.15, 1.15)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-        if self.battery.get("saver_on") and not self.battery.get("no_battery"):
-            leaf = QPainterPath(QPointF(10.8, 11.8))
-            leaf.quadTo(9.5, 4, 19.5, 2.3)
-            leaf.quadTo(18.3, 12, 10.8, 11.8)
-            painter.setPen(QPen(surface, 2.2))
-            painter.setBrush(ink)
-            painter.drawPath(leaf)
-        elif self.battery.get("charging"):
-            bolt = (11.8, 3, 7.9, 12.3, 12.1, 12.3, 9.9, 20.8)
-            painter.setPen(QPen(surface, 4.1, Qt.PenStyle.SolidLine,
-                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            stroke(painter, bolt)
-            painter.setPen(QPen(ink, 1.7, Qt.PenStyle.SolidLine,
-                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            stroke(painter, bolt)
+
+class BatteryIcon(QWidget):
+    """The latest Windows reading is authoritative. Only the painted fill eases."""
+    def __init__(self, palette):
+        super().__init__()
+        self.setFixedSize(52, 28)
+        self.palette_colors = palette
+        self.battery = {}
+        self.level = None
+        self.fill = QVariantAnimation(self)
+        self.fill.setDuration(DESKTOP["motion"]["segmentMs"])
+        self.fill.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self.fill.valueChanged.connect(self._level)
+        self.pulse = QVariantAnimation(self)
+        self.pulse.setDuration(DESKTOP["motion"]["chargeMs"])
+        self.pulse.setStartValue(0.)
+        self.pulse.setEndValue(1.)
+        self.pulse.valueChanged.connect(lambda _: self.update())
+
+    def _level(self, value):
+        self.level = value
+        self.update()
+
+    def settle(self):
+        self.fill.stop()
+        self.pulse.stop()
+        self._level(self.battery.get("percent"))
+
+    def hideEvent(self, event):
+        self.settle()
+        super().hideEvent(event)
+
+    def set_battery(self, status):
+        state = {key: status.get(key) for key in
+                 ("percent", "ac", "charging", "saver_on", "no_battery", "low", "critical")}
+        if state["no_battery"]:
+            state.update(percent=None, ac=False, charging=False, saver_on=False)
+        previous = self.battery
+        if previous == state:
+            return
+        self.battery = state
+        target = state["percent"]
+        if not motion_enabled() or not self.isVisible():
+            self.settle()
+            return
+        if previous.get("percent") != target:
+            self.fill.stop()
+            if target is None or self.level is None:
+                self.level = target
+            else:
+                self.fill.setStartValue(float(self.level))
+                self.fill.setEndValue(float(target))
+                self.fill.start()
+        if not state["charging"]:
+            self.pulse.stop()
+        elif not previous.get("charging"):
+            self.pulse.start()
+        self.update()
+
+    def paintEvent(self, event):
+        colors, state = self.palette_colors(), self.battery
+        surface = QColor(colors["card"])
+        ink = QColor(colors["muted"])
+        low = state.get("critical") or state.get("low")
+        # Windows can keep AC online while the battery is idle near full.
+        powered = state.get("ac") or state.get("charging")
+        bar = QColor(colors["warning" if low else "gpu" if powered else "accent"])
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(bar if low else ink, 1.6))
+            p.drawRoundedRect(QRectF(1, 3.5, 44, 21), 5, 5)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(ink)
+            p.drawRoundedRect(QRectF(47.5, 10, 3, 8), 1.5, 1.5)
+            if self.level is None and not powered:
+                p.setPen(QPen(ink, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                stroke(p, (17, 20, 29, 8) if state.get("no_battery") else (18, 14, 28, 14))
+            elif self.level is not None:
+                inner = QRectF(4, 6.5, 38, 15)
+                p.save()
+                p.setClipRect(QRectF(inner.x(), inner.y(), inner.width() * self.level / 100, inner.height()))
+                p.setBrush(bar)
+                p.drawRoundedRect(inner, 2.5, 2.5)
+                p.restore()
+            if powered:
+                p.save()
+                p.translate(23, 14)
+                if self.pulse.state() == QVariantAnimation.State.Running and motion_enabled():
+                    scale = 1 + .23 * math.sin(math.pi * self.pulse.currentValue())
+                    p.scale(scale, scale)
+                bolt = (1, -5.4, -3.1, .4, 2.8, .4, -.8, 5.6)
+                for color, width in ((surface, 4.6), (bar, 1.65)):
+                    p.setPen(QPen(color, width, Qt.PenStyle.SolidLine,
+                                  Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                    stroke(p, bolt)
+                p.restore()
+            if state.get("saver_on"):
+                p.translate(29, -1)
+                leaf = QPainterPath(QPointF(10.8, 11.8))
+                leaf.quadTo(9.5, 4, 19.5, 2.3)
+                leaf.quadTo(18.3, 12, 10.8, 11.8)
+                p.setPen(QPen(surface, 2.2))
+                p.setBrush(QColor(colors["gpu"]))
+                p.drawPath(leaf)
 
 
 class ComboBox(QComboBox):
@@ -867,16 +1006,37 @@ class CurvePlot(Plot):
         self.drag = None
         self.editable = False
         self.setMinimumHeight(214)
+        self.markers = QVariantAnimation(self)
+        self.markers.setDuration(DESKTOP["motion"]["segmentMs"])
+        self.markers.setStartValue(0.)
+        self.markers.setEndValue(1.)
+        self.markers.valueChanged.connect(self._refresh_markers)
+
+    def _refresh_markers(self, _progress):
+        # Repaint only the markers. Never interpolate the actual control points.
+        rect = self.bounds()
+        for temperature, percent in self.points:
+            center = self.point_at(temperature, percent, rect).toPoint()
+            self.update(center.x() - 10, center.y() - 10, 21, 21)
+
+    def hideEvent(self, event):
+        self.markers.stop()
+        super().hideEvent(event)
 
     def load(self, points, editable):
+        previous = self.points
         self.points = [list(point) for point in points]
+        if previous and previous != self.points and self.isVisible() and motion_enabled():
+            self.markers.stop()
+            self.markers.start()
         self.editable = editable
         self.drag = None
         self.setCursor(Qt.CursorShape.CrossCursor if editable else Qt.CursorShape.ArrowCursor)
         self.update()
 
-    def point_at(self, temperature, percent):
-        rect = self.bounds()
+    def point_at(self, temperature, percent, rect=None):
+        if rect is None:
+            rect = self.bounds()
         return QPointF(rect.left() + (temperature - 20) * rect.width() / 90,
                        rect.bottom() - percent * rect.height() / 100)
 
@@ -891,7 +1051,7 @@ class CurvePlot(Plot):
         c, r = self.palette_colors(), self.bounds()
         p.fillRect(self.rect(), QColor(c["card"]))
         for value in (0, 25, 50, 75, 100):
-            point = self.point_at(20, value)
+            point = self.point_at(20, value, r)
             p.setPen(QColor(c["line"]))
             p.drawLine(point, QPointF(r.right(), point.y()))
             p.setPen(QColor(c["muted"]))
@@ -899,7 +1059,7 @@ class CurvePlot(Plot):
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{value}%")
         line = self.fontMetrics().height()
         for temp in (20, 40, 60, 80, 100):
-            x = self.point_at(temp, 0).x()
+            x = self.point_at(temp, 0, r).x()
             p.drawText(QRectF(x - 17, r.bottom() + 4, 34, line),
                        Qt.AlignmentFlag.AlignCenter, qdeck_windows.fmt_temp(temp, self.unit()))
         p.drawText(QRectF(r.left(), r.bottom() + 5 + line, r.width(), line),
@@ -908,7 +1068,7 @@ class CurvePlot(Plot):
             return
         path = QPainterPath()
         for i, temp in enumerate([20, *(t for t, _ in self.points), 110]):
-            point = self.point_at(temp, qdeck_config.curve_speed(self.points, temp))
+            point = self.point_at(temp, qdeck_config.curve_speed(self.points, temp), r)
             if i:
                 path.lineTo(point)
             else:
@@ -924,12 +1084,18 @@ class CurvePlot(Plot):
         p.setPen(QPen(color, 2))
         p.drawPath(path)
         p.setBrush(QColor(c["card"]))
+        radius = 4
+        if self.markers.state() == QVariantAnimation.State.Running and motion_enabled():
+            radius += 2.5 * math.sin(math.pi * self.markers.currentValue())
         for point in self.points:
-            p.drawEllipse(self.point_at(*point), 4, 4)
+            p.drawEllipse(self.point_at(*point, r), radius, radius)
 
     def mousePressEvent(self, event):
         if not self.editable or not self.bounds().contains(event.position()):
             return
+        if self.markers.state() == QVariantAnimation.State.Running:
+            self.markers.stop()
+            self.update()
         distances = [(self.point_at(*pt) - event.position()).manhattanLength()
                      for pt in self.points]
         index = min(range(len(distances)), key=distances.__getitem__)

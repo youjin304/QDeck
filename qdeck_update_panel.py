@@ -1,6 +1,5 @@
 """Settings panel for updates and author contact."""
 
-import hashlib
 import os
 from pathlib import Path
 
@@ -29,6 +28,8 @@ def about_panel(window, version, *, can_install, install_downloaded):
         page = f"{RELEASES_URL}/tag/{tag}" if tag else RELEASES_URL
         if not QDesktopServices.openUrl(QUrl(page)):
             status.setText("无法打开浏览器。")
+        else:
+            window.set_notice("update", "")
 
     def finished(reply):
         from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
@@ -61,6 +62,7 @@ def about_panel(window, version, *, can_install, install_downloaded):
             status.setText("无法识别 GitHub 返回的版本信息。")
             return
         status.setText(f"发现新版 {tag.removeprefix('v')}" if tag else "当前已是最新正式版。")
+        window.set_notice("update", f"发现新版本 {tag}" if tag else "")
         if tag:
             release.setProperty("tag", tag)
             release.setText("查看新版")
@@ -95,6 +97,7 @@ def about_panel(window, version, *, can_install, install_downloaded):
         reply.finished.connect(lambda: finished(reply))
 
     def install_update():
+        import hashlib
         from PySide6.QtNetwork import QNetworkReply
         if not asset or not can_install() or not installed_build():
             return

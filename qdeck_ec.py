@@ -660,7 +660,10 @@ class ControlWorker:
             self._control(frame)
             if not self.running:
                 break
-            host.metrics(frame, history_only=self.history_only)
+            # Optional NVML telemetry is independent of temperature and fan protection.
+            light_gpu = self.cfg.get("mem", "light_gpu", default=False)
+            self._current["light_gpu"] = light_gpu
+            host.metrics(frame, history_only=self.history_only, skip_gpu_metrics=light_gpu)
             if not self.running:
                 break
             interval = max(minimum, self._publish(frame))
@@ -685,6 +688,8 @@ class ControlWorker:
             if (control_ready and self.running and not self.use_sim
                     and self.cfg.get("control", "auto_apply", default=True)):
                 self.ec.apply(cpu_target or 0, gpu_target or 0, source="auto")
+        elif frame.GpuDisabled and cpu is not None:
+            self._misses = 0
         else:
             self._misses += 1
             if self._misses in (10, 60):
@@ -703,7 +708,8 @@ class ControlWorker:
             ec_gpu = self._read_ec_fan(self.ec.REG_GPU)
         disp_cpu, disp_gpu = (ec_cpu, ec_gpu) if dry_run else self.ec.last_written
         self._current = {
-            "cpu": cpu, "gpu": gpu, "ok": ready, "time": _dt.datetime.now(),
+            "cpu": cpu, "gpu": gpu, "gpu_disabled": frame.GpuDisabled,
+            "ok": ready, "time": _dt.datetime.now(),
             "cpu_fan": disp_cpu, "gpu_fan": disp_gpu,
             "curve_cpu": cpu_target, "curve_gpu": gpu_target,
             "ec_cpu": ec_cpu, "ec_gpu": ec_gpu, "ec_auto": ec_auto, "ec_read": read_ec,
@@ -728,7 +734,7 @@ class ControlWorker:
                                  (frame.CpuMhz, frame.CpuPower, frame.GpuCoreMhz, frame.GpuMemoryMhz,
                                   frame.GpuPower, frame.Battery, frame.Ac, "本机" if self.ec.dry_run else "软件",
                                   frame.Ssd, frame.Board, frame.Bridge, frame.Zone,
-                                  frame.RamUsed, frame.RamTotal, frame.RamPercent))
+                                  frame.RamUsed, frame.RamTotal, frame.RamPercent, frame.SystemFan))
         except Exception:
             Log.exception("worker/history")
         try:
@@ -818,8 +824,12 @@ class History:
             return list(self.samples), list(self.extra), self.version
 
     def export_csv(self, path: str, *, spreadsheet: bool = False) -> int:
+        return self.export_csv_counts(path, spreadsheet=spreadsheet)[0]
+
+    def export_csv_counts(self, path: str, *, spreadsheet: bool = False) -> tuple[int, int]:
         rows, extras, _ = self.snapshot_all()
         extras = [()] * (len(rows) - len(extras)) + extras
+        chipset_count = 0
 
         def number(value, decimals=None):
             return None if value is None else round(float(value), decimals)
@@ -828,36 +838,44 @@ class History:
             header = ["日期", "时间",
                       "CPU\n温度 °C", "CPU\nMHz", "CPU\n功耗 W", "CPU\n风扇 %", "CPU\nRPM",
                       "GPU\n温度 °C", "GPU\nMHz", "显存\nMHz", "GPU\n功耗 W", "GPU\n风扇 %", "GPU\nRPM",
-                      "硬盘\n°C", "主板\n°C", "蓝桥\n°C", "机身\n°C",
+                      "硬盘\n°C", "主板\n°C", "南桥 PCH\n°C", "机身\n°C",
                       "内存\n已用 GB", "内存\n总量 GB", "内存\n占用 %", "电量\n%", "供电", "调度"]
         else:
             header = ["时间",
                       "CPU温度", "CPU频率MHz", "CPU功耗W", "CPU风扇百分比", "CPU风扇RPM",
                       "GPU温度", "GPU核心MHz", "GPU显存MHz", "GPU功耗W", "GPU风扇百分比", "GPU风扇RPM",
-                      "硬盘温度", "主板温度", "蓝桥温度", "机身温度",
+                      "硬盘温度", "主板温度", "南桥温度", "机身温度",
                       "内存已用GB", "内存总量GB", "内存占用%", "电池电量%", "是否插电", "调度"]
 
+        has_system_fan = any(len(extra) > 15 and extra[15] is not None for extra in extras)
+        if has_system_fan:
+            header.append("系统风扇\nRPM" if spreadsheet else "系统风扇RPM")
         with open(path, "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(header)
             for row, extra in zip(rows, extras):
                 stamp, cpu, gpu, cpu_fan, gpu_fan, cpu_rpm, gpu_rpm = (row + (None, None))[:7]
                 (cpu_mhz, cpu_w, gpu_mhz, vram_mhz, gpu_w, battery, ac, control,
-                 disk, board, bridge, chassis, memory_used, memory_total, memory_pct) = (
-                    tuple(extra) + (None,) * 15)[:15]
+                 disk, board, bridge, chassis, memory_used, memory_total, memory_pct, system_rpm) = (
+                    tuple(extra) + (None,) * 16)[:16]
+                if bridge is not None:
+                    chipset_count += 1
                 if spreadsheet:
                     time_columns = [stamp.strftime("%y.%m.%d"), stamp.strftime("%H:%M:%S")]
                     power = {0: "用电池", 1: "已插电"}.get(ac)
                 else:
                     time_columns = [stamp.strftime("%Y-%m-%d %H:%M:%S")]
                     power = number(ac, 0)
-                writer.writerow([
+                fields = [
                     *time_columns,
                     number(cpu), number(cpu_mhz, 0), number(cpu_w, 1), number(cpu_fan), number(cpu_rpm),
                     number(gpu), number(gpu_mhz, 0), number(vram_mhz, 0), number(gpu_w, 1),
                     number(gpu_fan), number(gpu_rpm),
-                    number(disk, 0), number(board, 0), number(bridge, 0), number(chassis, 0),
+                    number(disk, 0), number(board, 0), number(bridge, 1), number(chassis, 0),
                     number(memory_used, 1), number(memory_total, 1), number(memory_pct, 0),
                     number(battery, 0), power, control,
-                ])
-        return len(rows)
+                ]
+                if has_system_fan:
+                    fields.append(number(system_rpm))
+                writer.writerow(fields)
+        return len(rows), chipset_count

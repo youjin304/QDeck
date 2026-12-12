@@ -41,6 +41,41 @@ class WindowShortcutTests(unittest.TestCase):
         Window.minimize_to_tray(window)
         window.showMinimized.assert_called_once_with()
 
+    def test_delayed_surface_release_skips_reopened_windows_and_pending_operations(self):
+        window = SimpleNamespace(quitting=False, tray=Mock(), isVisible=Mock(return_value=True),
+                                 isHidden=Mock(return_value=False), windowHandle=Mock(),
+                                 graphics_pending=False, destroy=Mock())
+        Window.release_hidden_surface(window)
+        window.destroy.assert_not_called()
+        window.isVisible.return_value = False
+        window.isHidden.return_value = True
+        window.graphics_pending = True
+        Window.release_hidden_surface(window)
+        window.destroy.assert_not_called()
+        window.graphics_pending = False
+        Window.release_hidden_surface(window)
+        window.destroy.assert_called_once_with()
+
+    def test_lighting_releases_art_but_keeps_edits(self):
+        from qdeck_widgets import LightingPreview, colors
+        for board, zones in [("NLZD", {3, 4, 5, 7, 8}), ("NL5", {3, 4, 5, 8}), ("", {3})]:
+            widget = LightingPreview(zones, lambda: colors("light"), board)
+            self.assertFalse(widget.parts)
+            widget.show()
+            self.app.processEvents()
+            self.assertEqual(set(widget.masks), zones)
+            widget.set_zone_lighting(3, 42, "breathing")
+            widget.hide()
+            self.assertFalse(widget.timer.isActive())
+            self.assertFalse(widget.parts or widget.layers or widget.masks)
+            widget.show()
+            self.app.processEvents()
+            self.assertEqual(set(widget.masks), zones)
+            self.assertEqual(widget.brightness[3], 42)
+            self.assertTrue(widget.timer.isActive())
+            widget.close()
+            widget.deleteLater()
+
     def test_camera_shortcut_dispatches_to_existing_camera_action(self):
         self.assertIn("toggle_camera", {action for action, *_ in QT_HOTKEY_ACTIONS})
         window = SimpleNamespace(toggle_camera=Mock())

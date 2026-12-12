@@ -7,14 +7,14 @@ from PySide6.QtCore import QEvent, QSignalBlocker, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QGridLayout, QHeaderView, QHBoxLayout,
-    QPlainTextEdit, QPushButton, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QPlainTextEdit, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import qdeck_diagnostics
 import qdeck_ec_trace
 import qdeck_hardware
 from qdeck_dialogs import PanelDialog
-from qdeck_widgets import GAP, GRID, SECTION_GAP, ComboBox, Navigation, data_font, label
+from qdeck_widgets import GAP, ActionButton, GRID, SECTION_GAP, ComboBox, Navigation, data_font, label
 
 
 NUMERIC_ALIGNMENT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -133,14 +133,14 @@ class DeviceDetails(AnchoredDialog):
         actions = QHBoxLayout()
         actions.setSpacing(GAP)
         actions.addStretch()
-        export = QPushButton("导出适配包…")
+        export = ActionButton("导出适配包…")
         export.clicked.connect(window.export_adaptation)
         actions.addWidget(export)
-        self.copy_machine_button = QPushButton("复制机型信息")
+        self.copy_machine_button = ActionButton("复制机型信息")
         self.copy_machine_button.clicked.connect(self.copy_machine)
         self.copy_machine_button.setEnabled(False)
         actions.addWidget(self.copy_machine_button)
-        self.copy_button = QPushButton("复制详情")
+        self.copy_button = ActionButton("复制详情")
         self.copy_button.clicked.connect(self.copy_details)
         self.copy_button.setEnabled(False)
         actions.addWidget(self.copy_button)
@@ -224,7 +224,7 @@ class ECDiagnostics(AnchoredDialog):
         navigation = Navigation(subtle=True)
         self.tabs = QButtonGroup(navigation)
         for index, title in enumerate(self.tab_titles):
-            tab = QPushButton(title)
+            tab = ActionButton(title)
             tab.setCheckable(True)
             tab.setProperty("segment", True)
             self.tabs.addButton(tab, index)
@@ -245,9 +245,9 @@ class ECDiagnostics(AnchoredDialog):
 
         actions = QHBoxLayout()
         actions.setSpacing(GAP)
-        self.reload_button = QPushButton("刷新")
+        self.reload_button = ActionButton("刷新")
         self.reload_button.clicked.connect(self.reload)
-        export = QPushButton("导出诊断报告…")
+        export = ActionButton("导出诊断报告…")
         export.clicked.connect(window.export_diagnostics)
         actions.addStretch()
         actions.addWidget(self.reload_button)

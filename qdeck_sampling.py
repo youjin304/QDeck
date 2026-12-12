@@ -22,18 +22,19 @@ class Sample:
     Board: float | None = None
     Bridge: float | None = None
     FirmwareReady: bool = False
+    GpuDisabled: bool = False
 
     def fill_missing(self, backup):
         if self.Cpu is None:
             self.Cpu = backup.Cpu
-        if self.Gpu is None:
+        if self.Gpu is None and not self.GpuDisabled:
             self.Gpu = backup.Gpu
         self.Ssd, self.Board, self.Bridge = backup.Ssd, backup.Board, backup.Bridge
 
 
 _METRICS = ("CpuMhz", "CpuMaxMhz", "CpuPower", "GpuCoreMhz", "GpuMemoryMhz", "GpuPower",
             "GpuUsage", "GpuMemoryUsage", "GpuMemoryUsed", "GpuMemoryTotal",
-            "RamUsed", "RamTotal", "RamPercent", "Battery", "Ac", "Zone")
+            "RamUsed", "RamTotal", "RamPercent", "Battery", "Ac", "Zone", "Bridge")
 
 
 def _number(value):
@@ -122,12 +123,18 @@ class SamplingHost:
         frame.FirmwareReady = frame.Cpu is not None and frame.Gpu is not None
         return frame
 
-    def metrics(self, frame, *, history_only=False):
+    def metrics(self, frame, *, history_only=False, skip_gpu_metrics=False):
         present = any(value is not None for value in
                       (frame.Cpu, frame.Gpu, frame.CpuFan, frame.GpuFan, frame.SystemFan))
         command = "metrics zone" if present else "metrics skip"
-        values = self.request(command + (" history" if history_only else "")).split(" ")
+        if history_only:
+            command += " history"
+        if frame.GpuDisabled or skip_gpu_metrics:
+            command += " no-gpu"
+        values = self.request(command).split(" ")
         for key, value in zip(_METRICS, values, strict=True):
+            if key == "Bridge" and frame.Bridge is not None:
+                continue  # A named sensor from this frame takes priority over cached telemetry.
             setattr(frame, key, _number(value))
         return frame
 

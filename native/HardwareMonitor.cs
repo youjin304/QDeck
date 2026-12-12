@@ -45,6 +45,14 @@ namespace QDeck.Sampling
             for (int count = 0; count < 64 && stack.Count > 0; count++)
             {
                 var device = stack.Pop();
+                if (device != hardware)
+                {
+                    // Only refresh the existing Super I/O provider. Do not poll embedded controllers.
+                    if (hardware.HardwareType.ToString() != "Storage" &&
+                        device.HardwareType.ToString() != "SuperIO") continue;
+                    try { device.Update(); }
+                    catch (Exception) { continue; }
+                }
                 foreach (var sensor in device.Sensors)
                     if (sensor.SensorType == SensorType.Temperature && sensor.Value.HasValue)
                         yield return sensor;
@@ -94,12 +102,12 @@ namespace QDeck.Sampling
                         var sensors = Temperatures(hardware, true).ToArray();
                         foreach (var sensor in sensors)
                         {
-                            if (Matches(sensor, "chipset") || Matches(sensor, "pch") || Matches(sensor, "南桥"))
+                            if (!Chipset.Valid(sensor.Value.Value)) continue;
+                            if (Chipset.Named(sensor.Name))
                                 sample.Bridge = sample.Bridge ?? sensor.Value;
                             else if (Matches(sensor, "system") || Matches(sensor, "board"))
                                 sample.Board = sample.Board ?? sensor.Value;
                         }
-                        sample.Board = sample.Board ?? sensors.Max(sensor => sensor.Value);
                     }
                 }
                 catch (Exception) { continue; }

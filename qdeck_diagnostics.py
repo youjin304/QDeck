@@ -362,9 +362,10 @@ def _process_memory_info(counter_type, handle=None):
     return counters
 
 
-def _combined_memory(counter_type):
+def _memory_by_process(counter_type):
     from qdeck_sampling import sampling_process
-    total = _process_memory_info(counter_type)
+    main = _process_memory_info(counter_type)
+    worker = None
     child = sampling_process()
     if child is not None:
         try:
@@ -372,12 +373,24 @@ def _combined_memory(counter_type):
         except OSError:
             if child.poll() is None:
                 raise
-        else:
-            total.WorkingSetSize += worker.WorkingSetSize
-            total.PrivateUsage += worker.PrivateUsage
-            if counter_type is _MemoryCountersEx2:
-                total.PrivateWorkingSetSize += worker.PrivateWorkingSetSize
+    return main, worker
+
+
+def _combined_memory(counter_type):
+    total, worker = _memory_by_process(counter_type)
+    if worker is not None:
+        total.WorkingSetSize += worker.WorkingSetSize
+        total.PrivateUsage += worker.PrivateUsage
+        if counter_type is _MemoryCountersEx2:
+            total.PrivateWorkingSetSize += worker.PrivateWorkingSetSize
     return total
+
+
+def memory_breakdown_mb():
+    main, worker = _memory_by_process(PROCESS_MEMORY_COUNTERS_EX)
+    mib = 1024 ** 2
+    return (main.WorkingSetSize / mib, worker.WorkingSetSize / mib if worker else 0,
+            (main.PrivateUsage + (worker.PrivateUsage if worker else 0)) / mib)
 
 
 def process_memory_counts():

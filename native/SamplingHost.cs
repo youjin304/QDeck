@@ -8,6 +8,7 @@ namespace QDeck.Sampling
     internal sealed class SamplingHost : IDisposable
     {
         private readonly SensorLoop loop = new SensorLoop();
+        private readonly Chipset chipset = new Chipset();
         private readonly Simulator simulator = new Simulator();
         private readonly bool simulated;
         private readonly int minimum;
@@ -48,7 +49,7 @@ namespace QDeck.Sampling
             return Fields(frame.CpuMhz, frame.CpuMaxMhz, frame.CpuPower, frame.GpuCoreMhz,
                 frame.GpuMemoryMhz, frame.GpuPower, frame.GpuUsage, frame.GpuMemoryUsage,
                 frame.GpuMemoryUsed, frame.GpuMemoryTotal, frame.RamUsed, frame.RamTotal,
-                frame.RamPercent, frame.Battery, frame.Ac, frame.Zone);
+                frame.RamPercent, frame.Battery, frame.Ac, frame.Zone, frame.Bridge);
         }
 
         private static byte[] Buffer(string data)
@@ -132,8 +133,12 @@ namespace QDeck.Sampling
                 case "decode":
                     return Thermal(Sample.Decode(Buffer(args[1]), Buffer(args[2])));
                 case "metrics":
-                    return Metrics(loop.Collect(simulated || args[1] != "zone",
-                                                args.Length == 3 && args[2] == "history"));
+                    bool skip = simulated || args[1] != "zone";
+                    var sample = loop.Collect(skip, Array.IndexOf(args, "history") >= 0,
+                                             Array.IndexOf(args, "no-gpu") >= 0);
+                    if (!skip && !sample.Bridge.HasValue)
+                        sample.Bridge = chipset.Read();
+                    return Metrics(sample);
                 case "gpu":
                     if (gpu == null)
                         gpu = new GpuMetrics();
@@ -160,7 +165,7 @@ namespace QDeck.Sampling
                 case "exchange":
                     return Exchange(Buffer(args[1]));
                 case "zone":
-                    return SensorLoop.ThermalZone().ToString();
+                    return SensorLoop.ThermalZones().Zone.ToString();
                 case "open":
                     if (monitor == null)
                         monitor = new HardwareMonitor(args[1] == "board");

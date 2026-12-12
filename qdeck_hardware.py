@@ -14,6 +14,7 @@ from qdeck_demo_display import demo_vga_generation
 from qdeck_oem_profile import OemCapabilities, capabilities, installed_brand
 from qdeck_ec_trace import ec_activity
 from qdeck_power import battery_status
+from qdeck_pnp import nvidia_disabled
 from qdeck_sampling import Sample, sampler
 
 
@@ -461,6 +462,7 @@ class GmWmiSensors:
         self.native_sku = None
         self.native_protocol = None
         self.native_verified = False
+        self.cpu_monitor_only = False
         self._identity_prefix = None
         if not self.profile.firmware_reads:
             return
@@ -588,6 +590,7 @@ class GmWmiSensors:
     def verify_native(self):
         self.native_sku = self.native_protocol = None
         self.native_verified = False
+        self.cpu_monitor_only = False
         self._identity_prefix = None
         if not self.available:
             return False, "未找到档案要求的 RW_GMWMI 实例"
@@ -611,7 +614,11 @@ class GmWmiSensors:
             return False, f"固件 SKU 0x{sku:02X}，未通过此机型的档案校验"
         if self.profile.identity_only:
             return False, f"已读取固件身份 · SKU 0x{sku:02X}，使用 Windows 监控"
-        if any(temp is None for temp in self.read_all()[:2]):
+        cpu, gpu = self.read_all()[:2]
+        if cpu is not None and nvidia_disabled():
+            self.cpu_monitor_only = True
+            return False, "启动时独显已禁用，仅监控。恢复独显后请重启 QDeck 以复核风扇通道。"
+        if cpu is None or gpu is None:
             return False, "已读取固件身份，固件温度自检失败"
         self.native_verified = True
         return True, f"固件监控已就绪 · SKU 0x{sku:02X}"
@@ -701,14 +708,19 @@ class SensorsProxy:
         return self.read_sample()[0]
 
     def read_frame(self):
-        self.firmware_temperatures_ready = False
         if self.primary is not None and self.primary.available:
             frame = self.primary.read_frame()
-            self.firmware_temperatures_ready = frame.FirmwareReady
-            if self.firmware_temperatures_ready:
-                return frame
         else:
             frame = Sample()
+        # A disabled adapter may still have a stale EC reading. Never feed it
+        # (or a fallback iGPU temperature) into the discrete fan curve.
+        frame.GpuDisabled = nvidia_disabled()
+        if frame.GpuDisabled:
+            frame.Gpu = None
+            frame.FirmwareReady = False
+        self.firmware_temperatures_ready = frame.FirmwareReady
+        if frame.FirmwareReady or (frame.GpuDisabled and frame.Cpu is not None):
+            return frame
         if self._fallback_factory is not None:
             self.fallback = self._fallback_factory()
             self._fallback_factory = None
@@ -1198,7 +1210,7 @@ def build_sensors(use_sim: bool = False, prefer_gmwmi: bool = True, native=None)
 
     profile = device_profile()
     gm = None
-    if native is not None and native.native_verified:
+    if native is not None and (native.native_verified or native.cpu_monitor_only):
         gm = native
     elif prefer_gmwmi and not profile.uses_native_wmi and profile.firmware_reads:
         try:

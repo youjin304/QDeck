@@ -84,23 +84,37 @@ namespace QDeck.Sampling
         private CpuMetrics cpu;
         private GpuMetrics gpu;
         private readonly Stopwatch zoneAge = new Stopwatch();
-        private double? zone;
+        private double? zone, chipsetZone;
 
-        public static double? ThermalZone()
+        internal static void AddZone(Sample sample, string name, double celsius)
         {
+            if (!(celsius > 0 && celsius < 150)) return;
+            var parts = (name ?? "").ToUpperInvariant().Split('\\', '.');
+            string id = parts[parts.Length - 1].Split('_')[0];
+            if (id == "PCH" || id == "PCHZ" || id == "PCHT" ||
+                (id.Length == 4 && id.StartsWith("PCH") && Char.IsDigit(id[3])))
+                sample.Bridge = sample.Bridge ?? celsius;
+            else
+                sample.Zone = sample.Zone ?? celsius;
+        }
+
+        public static Sample ThermalZones()
+        {
+            var result = new Sample();
             try
             {
                 using (var search = new ManagementObjectSearcher(@"root\wmi",
-                    "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature"))
+                    "SELECT InstanceName, CurrentTemperature FROM MSAcpi_ThermalZoneTemperature"))
                 using (var results = search.Get())
                 {
                     foreach (ManagementObject item in results)
                         using (item)
-                            return Math.Round(Convert.ToDouble(item["CurrentTemperature"]) / 10 - 273.15, 1);
+                            AddZone(result, item["InstanceName"] as string,
+                                Math.Round(Convert.ToDouble(item["CurrentTemperature"]) / 10 - 273.15, 1));
                 }
             }
             catch (Exception) {}
-            return null;
+            return result;
         }
 
         private void SystemMetrics(Sample sample, bool skipZone)
@@ -122,12 +136,15 @@ namespace QDeck.Sampling
             }
             if (!skipZone)
             {
-                if (!zoneAge.IsRunning || zoneAge.Elapsed.TotalSeconds >= 300)
+                if (!zoneAge.IsRunning || zoneAge.Elapsed.TotalSeconds >= (chipsetZone.HasValue ? 15 : 300))
                 {
-                    zone = ThermalZone();
+                    var zones = ThermalZones();
+                    zone = zones.Zone;
+                    chipsetZone = zones.Bridge;
                     zoneAge.Restart();
                 }
                 sample.Zone = zone;
+                sample.Bridge = chipsetZone;
             }
         }
 
@@ -163,7 +180,7 @@ namespace QDeck.Sampling
             }
         }
 
-        public Sample Collect(bool skipZone, bool historyOnly)
+        public Sample Collect(bool skipZone, bool historyOnly, bool gpuDisabled = false)
         {
             var sample = new Sample();
             try
@@ -175,9 +192,19 @@ namespace QDeck.Sampling
             catch (Exception) {}
             try
             {
-                if (gpu == null)
-                    gpu = new GpuMetrics();
-                gpu.Read(sample, historyOnly);
+                if (gpuDisabled)
+                {
+                    // Reacquire a fresh NVML handle when the adapter returns.
+                    if (gpu != null)
+                        gpu.Dispose();
+                    gpu = null;
+                }
+                else
+                {
+                    if (gpu == null)
+                        gpu = new GpuMetrics();
+                    gpu.Read(sample, historyOnly);
+                }
             }
             catch (Exception) {}
             SystemMetrics(sample, skipZone);

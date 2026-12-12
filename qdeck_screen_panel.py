@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, QTimer, Qt
-from PySide6.QtWidgets import QApplication, QFormLayout, QHBoxLayout, QPushButton
+from PySide6.QtWidgets import QApplication, QFormLayout, QHBoxLayout
 
 from qdeck_dialogs import MessageDialog, dialog_file
 
@@ -13,7 +13,7 @@ from qdeck_oem_display import MODES, OemPage, oem_display
 import qdeck_windows
 import qdeck_display as display
 from qdeck_mux import MuxState, windows_mux
-from qdeck_widgets import GAP, SECTION_GAP, ComboBox, button, card, label, row
+from qdeck_widgets import GAP, ActionButton, SECTION_GAP, ComboBox, Navigation, button, card, label, row
 
 
 def demo_display_settings(open_lighting):
@@ -46,8 +46,8 @@ def demo_display_settings(open_lighting):
     target.setAccessibleName("原厂模拟目标模式")
     for mode, name in modes.items():
         target.addItem(name, mode.value)
-    apply = QPushButton("模拟切换")
-    restart = QPushButton("模拟重启")
+    apply = ActionButton("模拟切换")
+    restart = ActionButton("模拟重启")
     row(box, profile, target, apply, restart)
     box.addWidget(state_text)
     actions = QHBoxLayout()
@@ -99,26 +99,67 @@ def demo_display_settings(open_lighting):
     return frame
 
 
+def _control_busy(window):
+    return (window.performance_pending or window.fan_restore_pending or window.light_write_pending
+            or (window.ec and (not window.ec.dry_run or window.ec.restore_required)))
+
+
+def _offer_restart(window, name):
+    if (window.quitting or window.options.dry_run or not window.ec or window.ec.simulated
+            or window.graphics_pending or _control_busy(window)):
+        return
+    buttons = MessageDialog.StandardButton
+    message = f"已提交「{name}」。" if name else "显卡模式正在等待重启。"
+    dialog = MessageDialog(window, "重启以应用显卡模式",
+                           message + "请保存工作。重启后可重新检测显卡模式。",
+                           buttons.Yes | buttons.No)
+    dialog.button(buttons.Yes).setText("立即重启")
+    dialog.button(buttons.No).setText("稍后重启")
+    dialog.setDefaultButton(buttons.No)
+    if dialog.exec() != buttons.Yes or window.quitting:
+        return
+    if window.graphics_pending or _control_busy(window):
+        MessageDialog.warning(window, "重启已取消", "请先切回只读监控，等待控制操作完成。")
+    elif not qdeck_windows.request_windows_restart():
+        MessageDialog.warning(window, "重启未确认", "请保存工作后从 Windows 开始菜单重启。")
+
+
 def graphics_settings(window):
     frame, box = card("显卡模式 · 实验性")
     info = label("按固件能力检测可用模式。无需启动原厂控制台。", "muted")
     info.setWordWrap(True)
     box.addWidget(info)
-    connect = QPushButton("检测显卡模式")
-    choices = {key: QPushButton(name) for key, name in MODES.items()}
-    row(box, connect, *choices.values())
+    connect = ActionButton("检测显卡模式")
+    choices = {key: ActionButton(name) for key, name in MODES.items()}
+    track = Navigation(subtle=True)
+    track.set_mode_track()
+    for item in choices.values():
+        item.setProperty("segment", True)
+        item.setCheckable(True)
+        item.confirmed_only = True
+        track.buttons.addWidget(item, 1)
+    row(box, connect, track)
+
+    def mark_active(mode):
+        for key, item in choices.items():
+            item.setChecked(key == mode)
+        track.select(choices.get(mode))
+
     page = OemPage("idle")
 
     def show_oem(result, target):
         nonlocal page
         page = result
         window.graphics_pending = False
+        if page.status in {"restart", "pending", "ready"}:
+            window.set_notice("restart", "" if page.status == "ready" else "显卡切换待重启")
         connect.setText("重新检测")
         connect.setEnabled(True)
         detect.setEnabled(page.status not in {"pending", "restart", "uncertain", "recovery"})
         for key, item in choices.items():
             item.setEnabled(key in page.modes)
             item.setToolTip("需重启" if key in page.restart else "")
+        mark_active(page.current if page.status == "ready" else target if page.status == "verified" else "")
         if page.status == "ready":
             note = {"hdmi": "请拔下 HDMI 后再切换核显。",
                     "hybrid_first": "请先切换到混合模式并重启，再选择核显。"}.get(page.reason, "")
@@ -127,7 +168,7 @@ def graphics_settings(window):
         name = MODES.get(target, "")
         info.setText({
             "verified": f"已读回{name}。",
-            "restart": f"已向固件提交{name}。请保存工作，手动重启后重新检测。",
+            "restart": f"已提交{name}。等待重启，重启后请重新检测。",
             "pending": "有待重启的显卡设置。请重启后重新检测。",
             "changed": "检测结果已过期或硬件状态有变化，请重新检测。",
             "dynamic": "固件启用动态显示切换，请使用下方 Windows 内屏输出。",
@@ -142,6 +183,10 @@ def graphics_settings(window):
             "uncertain": "未能确认切换结果，请先检查设备管理器和显卡状态，避免重复提交。",
             "recovery": "驱动恢复未确认。请在设备管理器检查 NVIDIA 显卡和平台控制器是否启用。",
         }.get(page.status, "无法读取固件显卡状态，请稍后重新检测。"))
+        if page.status in {"restart", "pending"}:
+            # Defer the modal dialog until the current batch of IO callbacks has finished.
+            submitted = name if page.status == "restart" else ""
+            QTimer.singleShot(0, lambda: _offer_restart(window, submitted))
 
     def request(target=""):
         nonlocal page, state
@@ -151,7 +196,7 @@ def graphics_settings(window):
             info.setText("只读启动时不可访问显卡固件。")
             return
         if target:
-            effect = "提交后需手动重启。" if target in page.restart else "会立即更改独显驱动状态。"
+            effect = "提交后可选择立即或稍后重启。" if target in page.restart else "会立即更改独显驱动状态。"
             prompt = f"切换到「{MODES[target]}」？{effect}可能短暂黑屏，请先保存工作并关闭使用独显的程序。"
         else:
             prompt = "读取原厂显卡状态？部分固件在查询时也会更新 CMOS 或 EC。此操作不会提交新的显卡模式。"
@@ -160,8 +205,7 @@ def graphics_settings(window):
             return
         if window.quitting or window.graphics_pending:
             return
-        if (window.performance_pending or window.fan_restore_pending or window.light_write_pending or
-                (window.ec and (not window.ec.dry_run or window.ec.restore_required))):
+        if _control_busy(window):
             info.setText("请先切回只读监控，等待风扇、灯光和性能操作完成。")
             return
         token = page.token if target else ""
@@ -193,10 +237,10 @@ def graphics_settings(window):
     modes = ComboBox()
     modes.setAccessibleName("内屏输出方式")
     modes.hide()
-    apply = QPushButton("应用")
+    apply = ActionButton("应用")
     apply.setAccessibleName("应用内屏输出方式")
     apply.hide()
-    detect = QPushButton("检测显卡切换")
+    detect = ActionButton("检测显卡切换")
     row(box, detect, modes, apply)
 
     def update_apply():
@@ -251,6 +295,7 @@ def graphics_settings(window):
         window.graphics_pending = True
         if page.token:
             page = OemPage("idle")
+            mark_active("")
             info.setText("使用原厂切换前请重新检测。")
             for item in choices.values():
                 item.setEnabled(False)
@@ -293,13 +338,13 @@ def display_settings(window):
     profiles.currentTextChanged.connect(profiles.setToolTip)
     profiles.view().setTextElideMode(Qt.TextElideMode.ElideRight)
 
-    refresh = QPushButton("重新检测")
-    apply_rate = QPushButton("应用")
+    refresh = ActionButton("重新检测")
+    apply_rate = ActionButton("应用")
     apply_rate.setAccessibleName("应用刷新率")
-    apply_color = QPushButton("应用")
+    apply_color = ActionButton("应用")
     apply_color.setAccessibleName("应用颜色配置")
-    add = QPushButton("添加 ICC / ICM…")
-    settings = QPushButton("Windows 显示设置")
+    add = ActionButton("添加 ICC / ICM…")
+    settings = ActionButton("Windows 显示设置")
     def field_actions(field, *actions, fill=False):
         line = QHBoxLayout()
         line.setSpacing(GAP)

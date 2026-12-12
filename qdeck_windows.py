@@ -1124,7 +1124,8 @@ PERF_EC_MODE = {"HighPerformance": 0, "Game": 1, "PowerSaving": 2}
 #: 不同品牌父键名不同（雷神=LeiShen，别的可能是机械师/火影/…），
 #: 不同的人盘符和目录也可能不同，写死就等于只能在我这台机器上跑。
 CC_REG_PATH_FALLBACK = r"SOFTWARE\WOW6432Node\LeiShen\ControlCenter"
-CC_REG_VALUE = "PowerPlan"
+# GMRegisty.REG_MAIN 11, shared by the GUI and the tray daemon.
+CC_REG_VALUE = "ModeBeforeDC"
 
 #: 认这个键的"指纹值"：控制台一定会有其中几个
 _CC_REG_MARKERS = {"LEDModule", "FanControlStatus", "FanControlSelect",
@@ -1578,6 +1579,21 @@ def set_official_cc_startup(automatic: bool) -> tuple[bool, str]:
     return True, ""
 
 
+def request_windows_restart():
+    """User-confirmed restart, without forcing applications to close."""
+    directory = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory))
+    if not 0 < size < len(directory):
+        return False
+    try:
+        result = subprocess.run([os.path.join(directory.value, "shutdown.exe"), "/r", "/t", "0"],
+                                creationflags=subprocess.CREATE_NO_WINDOW, timeout=5, check=False)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        Log.exception("request_windows_restart")
+        return False
+
+
 def on_battery() -> bool:
     """现在是不是在用电池。读不到就当**不是** —— 宁可放行，别误拦。"""
     return ac_line_status() == 0
@@ -1651,37 +1667,50 @@ def screen_model_text(device=None, *, include_refresh=True) -> str:
 
 
 def get_control_center_mode():
-    """读 ControlCenter 记住的模式号（0/1/2）。读不到返回 None。
-
-    ★ 这个值就是"重新打开控制台会跳回哪个模式"的答案 ★
-    守护进程在启动/GUI 打开时读它，然后 SetPowerMode(它) —— 把我们写进
-    EC 的模式覆盖掉。实测本机上根本没有这个值，缺省读出来是 0，
-    所以控制台每次都把模式拉回"高性能(狂暴)"，不管我们设了什么。
-    """
+    """原厂恢复供电时使用的档位，不能当作当前固件读数。"""
     try:
         import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _cc_reg_path()) as k:
-            return int(winreg.QueryValueEx(k, CC_REG_VALUE)[0])
+        path = find_cc_registry()
+        if path:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as k:
+                mode, kind = winreg.QueryValueEx(k, CC_REG_VALUE)
+                if kind == winreg.REG_DWORD and mode in PERF_EC_MODE.values():
+                    return mode
     except OSError:
-        return None                     # 值不存在 —— 正是本机的情况
+        return None
     except Exception:
         Log.exception("get_control_center_mode")
         return None
 
 
 def set_control_center_mode(mode: int) -> bool:
-    """Only synchronize an existing OEM installation. Never create OEM keys."""
-    if not find_official_cc_exe():
+    """Sync a verified manual selection. Leave the remembered AC mode intact on DC."""
+    if mode not in PERF_EC_MODE.values():
+        return False
+    gui = find_official_cc_exe()
+    if not gui or ac_line_status() != 1:
         return True
     path = find_cc_registry()
     if not path:
         return False
     try:
         import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE) as k:
-            winreg.SetValueEx(k, CC_REG_VALUE, 0, winreg.REG_DWORD, int(mode))
-        Log.write(f"[perfmode] 已写入 ControlCenter 注册表 "
-                  f"{CC_REG_VALUE}={mode}")
+        access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, access) as k:
+            folder, _ = winreg.QueryValueEx(k, "PATH")
+            if os.path.normcase(os.path.normpath(folder)) != os.path.normcase(os.path.dirname(gui)):
+                return False
+            previous, kind = winreg.QueryValueEx(k, CC_REG_VALUE)
+            if kind != winreg.REG_DWORD or previous not in PERF_EC_MODE.values():
+                return False
+            if previous == mode:
+                return True
+            if ac_line_status() != 1:
+                return False
+            winreg.SetValueEx(k, CC_REG_VALUE, 0, winreg.REG_DWORD, mode)
+            if winreg.QueryValueEx(k, CC_REG_VALUE) != (mode, winreg.REG_DWORD):
+                return False
+        Log.write(f"[perfmode] ControlCenter {CC_REG_VALUE}={previous} -> {mode}")
         return True
     except Exception:
         Log.exception("set_control_center_mode")

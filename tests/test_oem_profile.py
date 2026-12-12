@@ -79,6 +79,20 @@ class OemTests(unittest.TestCase):
                 self.assertFalse(gm.can_set_power_mode)
             self.assertEqual(reader.exchange.call_count, 4)
 
+    def test_disabled_gpu_allows_cpu_monitoring_without_authorizing_control(self):
+        profile = hw.firmware_profile(hw.DeviceProfile("Unknown", ""), 52, 512, "other")
+        with (patch.object(hw, "sampler") as host, patch.object(hw, "device_profile", return_value=profile),
+              patch.object(hw, "nvidia_disabled", return_value=True)):
+            host.return_value.request.return_value = "ready"
+            host.return_value.exchange.return_value = packet(52, 512)
+            gm = hw.GmWmiSensors(profile)
+            gm.read_all = Mock(return_value=(43, None))
+            self.assertFalse(gm.verify_native()[0])
+            self.assertFalse(gm.native_verified)
+            self.assertFalse(gm.can_set_power_mode)
+            self.assertFalse(gm._can_write(518, 1))
+            self.assertIs(hw.build_sensors(native=gm).primary, gm)
+
     def test_invalid_identity(self):
         for sku, protocol in ((47, 512), (64, 512), (48, 0), (50, 64000), (None, None)):
             self.assertIsNone(capabilities(sku, protocol, "other"))

@@ -26,7 +26,7 @@ version_resource = versioninfo.VSVersionInfo(
 )
 assets = root / "data"
 resources = [(str(assets / name), "data") for name in
-             ("qdeck-shell.ico", "fancontrol.ico", "LibreHardwareMonitorLib.dll", "nbfc.exe")]
+             ("qdeck-shell.ico", "qdeck-classic.ico", "fancontrol.ico", "LibreHardwareMonitorLib.dll", "nbfc.exe", "desktop.json")]
 resources.append((str(build_mux(Path(workpath) / "native", force=True)), "data"))
 resources.append((str(build_sampling(Path(workpath) / "native", force=True)), "data"))
 probe_assets = root / "build_setup"

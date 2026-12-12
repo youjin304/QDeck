@@ -61,6 +61,18 @@ class FanControlUiTests(unittest.TestCase):
         self.assertTrue(self.window.status.text().startswith(read_only.text()))
         page.deleteLater()
 
+    def test_disabled_gpu_is_not_a_missing_sensor_error(self):
+        self.start_monitor(dry_run=True)
+        page = self.window.control_settings()
+        self.window.worker.latest = dict(cpu=41, gpu=None, gpu_disabled=True, ok=False)
+        self.window.update_status()
+        self.assertIn("独显已禁用", self.window.status.text())
+        self.assertFalse(self.window.control_group.buttons()[1].isEnabled())
+        self.window.worker.latest.update(gpu_disabled=False)
+        self.window.update_status()
+        self.assertIn("GPU 温度暂无读数", self.window.status.text())
+        page.deleteLater()
+
     def test_background_refresh_does_not_enable_follow_after_failed_restore(self):
         self.start_monitor(dry_run=True)
         page = self.window.control_settings()

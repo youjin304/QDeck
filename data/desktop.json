@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "dock": {"cell": 72, "icon": 23, "peak": 33, "radius": 1.65, "push": 4, "durationMs": 145},
+  "motion": {"selectMs": 165, "segmentMs": 240, "feedbackMs": 210, "chargeMs": 680, "sectionMs": 155, "themeMs": 225, "windowMs": 185},
+  "themes": {
+    "light": {
+      "bg": "#f3f5f8", "card": "#ffffff", "soft": "#edf0f5", "line": "#d7dee9",
+      "text": "#192332", "muted": "#526176", "accent": "#235cca", "on_accent": "#ffffff",
+      "selection": "#e4eeff", "cpu": "#205bc2", "gpu": "#087665", "warning": "#ac470d"
+    },
+    "dark": {
+      "bg": "#14171c", "card": "#20242b", "soft": "#2b3039", "line": "#414958",
+      "text": "#f0f3f8", "muted": "#b0baca", "accent": "#94bbff", "on_accent": "#102342",
+      "selection": "#293d5c", "cpu": "#92baff", "gpu": "#63d5bd", "warning": "#ffb47a"
+    }
+  },
+  "pages": [
+    {"id":"overview", "label":"概览", "icon":"layout-dashboard", "aliases":"gl overview 温控 温度 cpu gpu 内存"},
+    {"id":"fans", "label":"风扇", "icon":"fan", "aliases":"fs fan 风扇曲线 转速 调速"},
+    {"id":"peripherals", "label":"外设", "icon":"keyboard", "aliases":"ws peripherals 触摸板 cmb 摄像头 sxt camera 键盘 灯光 dg rgb 外设 按键屏蔽"},
+    {"id":"history", "label":"历史", "icon":"chart-no-axes-combined", "aliases":"ls history 温度历史 CSV 导出 南桥 PCH"},
+    {"id":"settings", "label":"设置", "icon":"settings", "aliases":"sz settings"},
+    {"id":"help", "label":"说明", "icon":"circle-question-mark", "aliases":"sm help 帮助"}
+  ],
+  "settings": [
+    {"id":"display", "group":"外观", "label":"显示与文字", "aliases":"xs 字体 大小 文字 缩放"},
+    {"id":"theme", "group":"外观", "label":"主题与配色", "aliases":"zt theme 深色 浅色 动效 悬浮导航"},
+    {"id":"icon", "group":"外观", "label":"应用图标", "aliases":"tb icon"},
+    {"id":"control", "group":"风扇与电源", "label":"控制模式", "aliases":"fs fan 风扇调度 只读 跟随曲线"},
+    {"id":"power", "group":"风扇与电源", "label":"性能联动", "aliases":"xn power 性能模式 办公 游戏 狂暴"},
+    {"id":"sampling", "group":"风扇与电源", "label":"采样与保护", "aliases":"cy fs 风扇 间隔 保护"},
+    {"id":"graphics", "group":"风扇与电源", "label":"显卡模式", "aliases":"xk dx hx gpu mux 独显直连 核显 混合"},
+    {"id":"hotkeys", "group":"快捷键", "label":"全局快捷键", "aliases":"kjj hotkey 热键"},
+    {"id":"startup", "group":"系统", "label":"开机自启", "aliases":"zq kj startup 自启动 官方控制台"},
+    {"id":"data", "group":"系统", "label":"数据与诊断", "aliases":"zd 日志 配置 诊断报告 导出"},
+    {"id":"memory", "group":"系统", "label":"内存占用", "aliases":"nc ram memory 精简独显采样"},
+    {"id":"about", "group":"系统", "label":"关于 QDeck", "aliases":"gy gx update 更新 联系作者 版本"}
+  ],
+  "dialogs": [
+    {"id":"devices", "label":"设备详情", "aliases":"sb 机型适配 主板 硬盘 BIOS"},
+    {"id":"diagnostics", "label":"EC 诊断", "aliases":"ec zd 超时 温控回放 ACPI"}
+  ]
+}
