@@ -46,6 +46,49 @@ class FanControlUiTests(unittest.TestCase):
         )
         self.window.worker = SimpleNamespace(running=True, status="firmware", latest={})
 
+    def test_live_rpm_distinguishes_zero_missing_and_third_fan(self):
+        w = self.window
+        w.fan_readings = {"cpu": QLabel(), "gpu": QLabel()}
+        w.system_fan_reading = QLabel()
+        w.update_fan_readings({"fan_rpm1": 0})
+        self.assertEqual(w.fan_readings["cpu"].text(), "0 RPM")
+        self.assertEqual(w.fan_readings["gpu"].text(), "—")
+        self.assertTrue(w.system_fan_reading.isHidden())
+        w.device_profile.fan_count = 3
+        w.ec = SimpleNamespace(native=SimpleNamespace(native_verified=True))
+        w.update_fan_readings({"fan_rpm1": 10000, "fan_rpm2": 2300, "fan_rpm3": 1500})
+        self.assertEqual(w.fan_readings["cpu"].text(), "10,000 RPM")
+        self.assertEqual(w.system_fan_reading.text(), "系统风扇 1,500 RPM")
+        w.system_fan_reading.close()
+
+    def test_history_uses_measured_rpm_without_fan_duty(self):
+        from qdeck_ec import History
+        w = self.window
+        w.cfg.get.side_effect = lambda *args, default=None: default
+        w.last_chart = None
+        w.history = History()
+        page = w.history_page()
+        self.addCleanup(page.close)
+        rpm, pct = w.fan_history_units.buttons()
+        w.history.add(35, 42, None, None, 10001, 0)
+        w.charts(10)
+        self.assertTrue(rpm.isChecked())
+        self.assertFalse(pct.isEnabled())
+        self.assertGreaterEqual(w.history_fans.ticks[-1], 10001)
+        self.assertEqual([rows[-1][1] for _, rows in w.history_fans.series], [10001, 0])
+        w.history.add(37, 41, 31, 38, 2020, 2048)
+        w.charts(10)
+        self.assertTrue(pct.isEnabled())
+        pct.setChecked(True)
+        w.last_chart = None
+        w.charts(10)
+        self.assertEqual([rows[-1][1] for _, rows in w.history_fans.series], [31, 38])
+        self.assertEqual(w.history_fans.ticks[-1], 100)
+        w.history.clear()
+        w.history.add(40, 37, None, None)
+        w.charts(10)
+        self.assertEqual(w.history_fans.empty_text, "这段时间未读取到风扇转速")
+
     def test_control_page_switches_to_live_follow_state_after_startup(self):
         page = self.window.control_settings()
         read_only, follow = self.window.control_group.buttons()

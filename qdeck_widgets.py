@@ -930,20 +930,34 @@ class Plot(QWidget):
         self.palette_colors = palette
         self.unit = unit
         self.percent = percent
+        self.rpm = False
+        self.empty_text = "等待采样"
         self.series = []
         self.window = 5
         self.ticks = temperature_ticks(None, None)
         self.setMinimumHeight(170)
 
-    def set_series(self, series, window, *, temperature_range=(None, None)):
+    def set_series(self, series, window, *, temperature_range=(None, None), fan_unit=None):
         self.series = series
         self.window = window
-        self.ticks = temperature_ticks(*temperature_range) if not self.percent else temperature_ticks(None, None)
+        self.rpm = fan_unit == "rpm"
+        self.percent = fan_unit == "percent"
+        self.empty_text = "等待采样"
+        if self.rpm:
+            peak = max((v for _, rows in series for _, v in rows if v is not None), default=None)
+            if peak is None and any(rows for _, rows in series):
+                self.empty_text = "这段时间未读取到风扇转速"
+            step = max(1, math.ceil((peak or 0) / 2000)) * 500
+            self.ticks = tuple(i * step for i in range(5))
+        else:
+            self.ticks = temperature_ticks(*temperature_range) if not self.percent else temperature_ticks(None, None)
         self.update()
 
     def bounds(self):
         metrics = QFontMetrics(data_font(self.font()))
-        if self.percent:
+        if self.rpm:
+            captions = (f"{self.ticks[-1]:,}",)
+        elif self.percent:
             captions = ("100%",)
         else:
             captions = (qdeck_windows.fmt_temp(value, self.unit(), with_unit=True)
@@ -963,7 +977,12 @@ class Plot(QWidget):
             p.setPen(QColor(c["line"]))
             p.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
             p.setPen(QColor(c["muted"]))
-            caption = f"{value}%" if self.percent else qdeck_windows.fmt_temp(value, self.unit(), with_unit=True)
+            if self.rpm:
+                caption = f"{value:,}"
+            elif self.percent:
+                caption = f"{value}%"
+            else:
+                caption = qdeck_windows.fmt_temp(value, self.unit(), with_unit=True)
             p.drawText(QRectF(0, y - 10, rect.left() - 7, 20),
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, caption)
         p.setPen(QColor(c["muted"]))
@@ -974,7 +993,7 @@ class Plot(QWidget):
                    f"−{self.window / 2:g} 分钟")
         p.drawText(timeline, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "现在")
         if not any(value is not None for _, rows in self.series for _, value in rows):
-            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "等待采样")
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.empty_text)
         p.setClipRect(rect.adjusted(-1, -2, 1, 2))
         low, high = self.ticks[0], self.ticks[-1]
         for token, rows in self.series:

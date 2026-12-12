@@ -16,7 +16,7 @@ from qdeck_data import Log, app_data_dir, resource_dir, script_dir
 from qdeck_diagnostics import recent_acpi_events
 from qdeck_ec_trace import ec_activity
 from qdeck_hardware import (
-    GmWmiSensors, build_sensors, device_profile, fan_pct,
+    GmWmiSensors, build_sensors, device_profile,
 )
 from qdeck_sampling import close_sampler, sampler
 from qdeck_probe_files import PROBE_ASSEMBLIES
@@ -727,9 +727,7 @@ class ControlWorker:
         try:
             if any(sample[key] is not None for key in ("cpu", "gpu", "fan_rpm1", "fan_rpm2", "fan_rpm3")):
                 cpu_fan, gpu_fan = sample["cpu_fan"], sample["gpu_fan"]
-                if not self.ec.native:
-                    cpu_fan = fan_pct(cpu_fan, frame.CpuFan, 0)
-                    gpu_fan = fan_pct(gpu_fan, frame.GpuFan, 1)
+                # RPM is measured. A fixed reference speed cannot establish fan duty.
                 self.history.add(frame.Cpu, frame.Gpu, cpu_fan, gpu_fan, frame.CpuFan, frame.GpuFan,
                                  (frame.CpuMhz, frame.CpuPower, frame.GpuCoreMhz, frame.GpuMemoryMhz,
                                   frame.GpuPower, frame.Battery, frame.Ac, "本机" if self.ec.dry_run else "软件",

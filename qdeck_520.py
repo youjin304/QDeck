@@ -666,7 +666,7 @@ class Window(QWidget):
         for column, chip in enumerate(("CPU", "GPU")):
             item, box = self.overview_card(chip, chip.lower())
             value = label("—", "metric", numeric=True)
-            detail = label("", "muted", numeric=True)
+            detail = label("", "section", numeric=True)
             secondary = label("", "muted", numeric=True)
             secondary.setWordWrap(True)
             box.addWidget(value)
@@ -678,7 +678,7 @@ class Window(QWidget):
         item, box = self.overview_card("内存与显存", "memory")
         self.memory_usage = self.usage_meter(box, "系统内存")
         self.video_usage = self.usage_meter(box, "专用显存")
-        self.system_fan = label("", "muted", numeric=True)
+        self.system_fan = label("", "section", numeric=True)
         self.system_fan.hide()
         box.addWidget(self.system_fan)
         grid.addWidget(item, 1, 2)
@@ -761,7 +761,13 @@ class Window(QWidget):
 
     def fan_page(self):
         page, main = scroll_page()
-        main.addWidget(label("风扇控制", "title"))
+        heading = QHBoxLayout()
+        heading.addWidget(label("风扇控制", "title"))
+        heading.addStretch()
+        self.system_fan_reading = label("", "section", numeric=True)
+        self.system_fan_reading.hide()
+        heading.addWidget(self.system_fan_reading)
+        main.addLayout(heading)
         frame, box = card("风扇模式")
         modes = QHBoxLayout()
         self.mode_group = segmented(modes, [(name, name) for name in qdeck_config.MODE_ORDER],
@@ -785,8 +791,17 @@ class Window(QWidget):
         main.addLayout(actions)
         curves = QHBoxLayout()
         self.curves = {}
+        self.fan_readings = {}
         for chip in ("cpu", "gpu"):
-            frame, box = card(chip.upper())
+            frame, box = card()
+            heading = QHBoxLayout()
+            heading.addWidget(label(chip.upper() + " 风扇", "section"))
+            heading.addStretch()
+            reading = label("—", "section", numeric=True)
+            reading.setAccessibleName(chip.upper() + " 风扇实时转速")
+            heading.addWidget(reading)
+            self.fan_readings[chip] = reading
+            box.addLayout(heading)
             plot = CurvePlot(self.palette_colors, self.unit, chip)
             plot.edited.connect(lambda points, chip=chip: self.save_curve(chip, points))
             box.addWidget(plot, 1)
@@ -1123,24 +1138,32 @@ class Window(QWidget):
         box.addWidget(self.history_text)
         main.addWidget(frame)
         self.history_plot = self.history_panel(main, "温度")
-        self.history_fans = self.history_panel(main, "风扇百分比", percent=True)
+        self.history_fans = self.history_panel(main, "风扇", fans=True)
         return page
 
-    def history_panel(self, main, title, *, percent=False):
+    def history_panel(self, main, title, *, fans=False):
         frame, box = card()
         header = QHBoxLayout()
         header.addWidget(label(title, "section"))
+        if fans:
+            self.fan_history_units = segmented(header, [("rpm", "转速 RPM"), ("percent", "百分比")],
+                                               "rpm", self.change_fan_unit)
+            self.fan_history_units.buttons()[1].setEnabled(False)
         header.addStretch()
         header.setSpacing(GAP)
         for chip in ("CPU", "GPU"):
             header.addWidget(TraceSwatch(self.palette_colors, chip.lower()))
             header.addWidget(label(chip, "muted"))
         box.addLayout(header)
-        plot = Plot(self.palette_colors, self.unit, percent=percent)
+        plot = Plot(self.palette_colors, self.unit)
         plot.setMinimumHeight(130)
         box.addWidget(plot, 1)
         main.addWidget(frame, 1)
         return plot
+
+    def change_fan_unit(self, _unit):
+        self.last_chart = None
+        self.refresh_view()
 
     def clear_history(self):
         if MessageDialog.question(self, "清空历史", "清空本次运行的采样记录？") == MessageDialog.StandardButton.Yes:
@@ -1180,6 +1203,24 @@ class Window(QWidget):
         now = datetime.now()
         span = timedelta(minutes=minutes)
         oldest = now - span
+        rpm_tab, percent_tab = self.fan_history_units.buttons()
+        has_pct = has_rpm = False
+        for stamp, _, _, cpu_pct, gpu_pct, cpu_rpm, gpu_rpm in reversed(samples):
+            if stamp < oldest:
+                continue
+            has_pct |= cpu_pct is not None or gpu_pct is not None
+            has_rpm |= cpu_rpm is not None or gpu_rpm is not None
+            if has_pct and has_rpm:
+                break
+        percent_tab.setEnabled(has_pct)
+        percent_tab.setToolTip("" if has_pct else "这段时间没有风扇百分比记录")
+        rpm_tab.setEnabled(has_rpm or not has_pct)
+        if not has_pct:
+            rpm_tab.setChecked(True)
+        elif not has_rpm:
+            percent_tab.setChecked(True)
+        rpm = rpm_tab.isChecked()
+        index = 5 if rpm else 3
         cpu_temp, gpu_temp, cpu_fan, gpu_fan = [], [], [], []
         for sample in samples:
             stamp = sample[0]
@@ -1188,8 +1229,8 @@ class Window(QWidget):
             x = 1 - (now - stamp) / span
             cpu_temp.append((x, sample[1]))
             gpu_temp.append((x, sample[2]))
-            cpu_fan.append((x, sample[3]))
-            gpu_fan.append((x, sample[4]))
+            cpu_fan.append((x, sample[index]))
+            gpu_fan.append((x, sample[index + 1]))
         cpu_low = min((v for _, v in cpu_temp if v is not None), default=None)
         gpu_low = min((v for _, v in gpu_temp if v is not None), default=None)
         cpu_peak = max((v for _, v in cpu_temp if v is not None), default=None)
@@ -1198,7 +1239,8 @@ class Window(QWidget):
         highest = max((v for v in (cpu_peak, gpu_peak) if v is not None), default=None)
         self.history_plot.set_series([("cpu", cpu_temp), ("gpu", gpu_temp)], minutes,
                                      temperature_range=(lowest, highest))
-        self.history_fans.set_series([("cpu", cpu_fan), ("gpu", gpu_fan)], minutes)
+        self.history_fans.set_series([("cpu", cpu_fan), ("gpu", gpu_fan)], minutes,
+                                     fan_unit="rpm" if rpm else "percent")
 
         def limits(low, high):
             if low == high:
@@ -1208,12 +1250,30 @@ class Window(QWidget):
         self.history_text.setText(f"{len(cpu_temp)} 条样本 · CPU {limits(cpu_low, cpu_peak)}"
                                   f" · GPU {limits(gpu_low, gpu_peak)}")
 
+    @staticmethod
+    def rpm_text(speed):
+        return f"{speed:,.0f} RPM" if speed is not None else "—"
+
+    def update_fan_readings(self, latest):
+        for chip, key in (("cpu", "fan_rpm1"), ("gpu", "fan_rpm2")):
+            self.fan_readings[chip].setText(self.rpm_text(latest.get(key)))
+        self.update_system_fan(self.system_fan_reading, latest)
+
+    def update_system_fan(self, reading, latest):
+        visible = bool(self.ec and self.ec.native and self.ec.native.native_verified
+                       and self.device_profile.fan_count == 3)
+        reading.setVisible(visible)
+        if visible:
+            reading.setText("系统风扇 " + self.rpm_text(latest.get("fan_rpm3")))
+
     def refresh_view(self):
         if not self.isVisible() and getattr(self, "shown_once", False):
             return
         self.refresh_peripherals()
         if self.active_page == HISTORY:
             self.charts(self.cfg.get("ui", "chart_minutes", default=10))
+        elif self.active_page == FANS:
+            self.update_fan_readings(self.worker.latest if self.worker else {})
         if self.active_page != OVERVIEW:
             return
         latest = self.worker.latest if self.worker else {}
@@ -1225,7 +1285,7 @@ class Window(QWidget):
                 speed = latest.get(rpm)
                 frequency = latest.get(clock)
                 power = latest.get(f"{name.lower()}_power")
-                detail.setText(f"风扇 {speed:.0f} RPM" if speed is not None else "风扇 —")
+                detail.setText("风扇 " + self.rpm_text(speed))
                 telemetry = [f"{frequency:.0f} MHz" if frequency is not None else "",
                              f"{power:.1f} W" if power is not None else ""]
                 if name == "GPU" and latest.get("gpu_disabled"):
@@ -1235,12 +1295,7 @@ class Window(QWidget):
                 else:
                     secondary.setText("  ·  ".join(filter(None, telemetry)))
             self.update_usage(self.video_usage, latest.get("gpu_mem_used"), latest.get("gpu_mem_total"))
-            show_system_fan = bool(self.ec and self.ec.native and self.ec.native.native_verified
-                                   and self.device_profile.fan_count == 3)
-            self.system_fan.setVisible(show_system_fan)
-            if show_system_fan:
-                rpm = latest.get("fan_rpm3")
-                self.system_fan.setText(f"系统风扇 {rpm:.0f} RPM" if rpm is not None else "系统风扇 —")
+            self.update_system_fan(self.system_fan, latest)
             vram_clock = latest.get("gpu_mem_mhz")
             self.video_usage[0].setToolTip(f"显存频率 {vram_clock:.0f} MHz" if vram_clock is not None else "")
             self.last_sample = latest
@@ -3018,7 +3073,7 @@ class Window(QWidget):
         for title, description in (
             ("风扇调度", "「设置 → 控制模式」可切换只读监控和跟随曲线。支持情况以设备详情为准。"),
             ("曲线编辑", "在「风扇 → 自定义模式」拖动控制点。单击空白处添加，右键删除。"),
-            ("历史采样", "「历史」显示所选时段的温度范围和风扇百分比。CSV 导出本次运行保留的样本。南桥（PCH）温度仅在传感器明确标识时记录，缺失时留空。"),
+            ("历史采样", "「历史」显示温度与风扇转速，有百分比记录时可切换查看。CSV 导出本次运行保留的样本。南桥（PCH）温度仅在传感器明确标识时记录，缺失时留空。"),
             ("EC 事件", "「概览 → EC 诊断 → 温控回放」可查看 ACPI 事件前后各 15 秒内的采样。"),
         ):
             frame, box = card(title)
