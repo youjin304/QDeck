@@ -68,6 +68,8 @@ class ECController:
         self.write_count = 0
         self.fail_count = 0
         self.read_fail_count = 0
+        self.confirm_fail_count = 0
+        self.last_fan_check = ""
         self.last_error = ""
         self.last_probe_failure = None
         self._probe_log_last = {}
@@ -104,6 +106,7 @@ class ECController:
         else:
             self._resolve_probe()
             self.probe_ok, self.probe_msg = self._selftest_read()
+        self.startup_probe_msg = self.probe_msg
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -309,8 +312,7 @@ class ECController:
         ok, out = self._run_probe(["write", reg, hex(int(value))], allow_in_dry=allow_in_dry, source=source)
         text = out.strip()
         if not ok or self._probe_error(text):
-            if text:
-                self._record_probe_failure("写入", reg, f"{source} {value:#x}".strip(), text)
+            self._record_probe_failure("写入", reg, f"{source} {value:#x}".strip(), text or "ec-probe 无输出")
             return False
         if text:
             Log.write(f"[ec] write {reg} {hex(int(value))} 输出: {text[:120]}")
@@ -333,6 +335,8 @@ class ECController:
         self.last_error = detail
         if operation == "读取":
             self.read_fail_count += 1
+        elif operation == "读回确认":
+            self.confirm_fail_count += 1
         else:
             self.fail_count += 1
         self.last_probe_failure = (_dt.datetime.now(), operation, reg, source, detail)
@@ -407,14 +411,17 @@ class ECController:
             return FanApplyResult.FAILED
         targets = ((need_cpu, self.REG_CPU, cpu_pct), (need_gpu, self.REG_GPU, gpu_pct))
         for needed, reg, speed in targets:
-            if needed and not self._write_reg(reg, speed, source):
-                self._fan_control_failure(source, self.last_error or "风扇命令写入失败")
+            if not needed:
+                continue
+            failures = self.fail_count
+            if not self._write_reg(reg, speed, source):
+                self._fan_control_failure(source, self.last_error or "风扇命令写入失败",
+                                          recorded=self.fail_count != failures)
                 return FanApplyResult.FAILED
             if needed and reg == self.REG_CPU and need_gpu:
                 time.sleep(0.15)
         for needed, reg, speed in targets:
-            if needed and parse_ec_pct(self._read_reg_verified(reg, source="写入确认")) != speed:
-                self._fan_control_failure(source, f"风扇寄存器 {reg} 写入值未确认")
+            if needed and not self._confirm_fan(reg, speed, source):
                 return FanApplyResult.FAILED
         self._last_write_at = time.monotonic()
         if need_cpu and _lc is not None and cpu_pct != _lc:
@@ -450,14 +457,52 @@ class ECController:
         self.write_count += 1
         return True
 
-    def _fan_control_failure(self, source, message, operation="写入"):
+    def _confirm_fan(self, reg, target, source):
+        """Only a valid, different duty can be a delayed update. Never resend it."""
+        started = time.monotonic()
+        readings = []
+        for attempt in range(2):
+            if attempt and (self._stop_writes.wait(0.12) or self.dry_run):
+                break
+            before = self.read_fail_count
+            raw = self._read_reg_verified(reg, source="写入复核" if attempt else "写入确认",
+                                          timeout=1 if attempt else 8)
+            actual = parse_ec_pct(raw)
+            if actual == target and not attempt:
+                return True
+            automatic = ec_is_auto(raw)
+            read_failed = self.read_fail_count != before
+            if read_failed:
+                value = "读取失败"
+            elif automatic:
+                value = "自动档 (0xFF)"
+            elif actual is None:
+                value = "格式或范围异常 " + repr(raw[:32])
+            else:
+                value = f"{actual}%"
+            readings.append(f"{value} ({(time.monotonic() - started)*1000:.0f} ms)")
+            if actual == target or actual is None:
+                break
+        detail = f"风扇 {reg} 目标 {target}% · 读回 " + " → ".join(readings)
+        self.last_fan_check = ("延迟复核通过 · " if actual == target else "") + detail
+        if actual == target:
+            Log.write(f"[ec] 延迟复核通过 [{source}] {detail}")
+            return True
+        if read_failed:
+            Log.write(f"[ec] 确认中断 [{source}] {detail}")
+        return self._fan_control_failure(source, detail, "读回确认", recorded=read_failed)
+
+    def _fan_control_failure(self, source, message, operation="写入", *, recorded=False):
         channel = "WMI 风扇控制" if self.profile.uses_native_fan_control else "ec-probe 风扇控制"
-        self._record_probe_failure(operation, channel, source, message)
+        if not recorded:
+            self._record_probe_failure(operation, channel, source, message)
         self.stop_writes()
         if self.profile.fan_register_control:
             self.cfg.set(True, "control", "dry_run")
+        required = self.restore_required
         restored = self._restore_auto_locked(False)
-        self.probe_msg = f"{message} · {'已停止接管' if restored else '自动调度未确认'}"
+        state = "已恢复自动调度" if restored else "自动调度未确认"
+        self.probe_msg = f"{state if required else '已停止接管'} · {message}"
         return False
 
     def firmware_sample_failed(self):
@@ -518,9 +563,9 @@ class ECController:
         Log.write("[ec] 警告：恢复自动控制未能确认，风扇可能仍处于手动转速")
         return False
 
-    def _read_reg_verified(self, reg: str, source="采样读回") -> str:
+    def _read_reg_verified(self, reg: str, source="采样读回", *, timeout=8) -> str:
         """读寄存器，返回清洗后的字符串（失败返回空串）。"""
-        ok, out = self._run_probe(["read", reg], timeout=8, source=source)
+        ok, out = self._run_probe(["read", reg], timeout=timeout, source=source)
         text = out.strip()
         if not ok or not text or self._probe_error(text):
             if self.exe:

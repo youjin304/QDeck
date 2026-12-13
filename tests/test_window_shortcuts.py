@@ -6,8 +6,8 @@ from unittest.mock import Mock, patch
 from qdeck_windows import QT_HOTKEY_ACTIONS
 
 try:
-    from PySide6.QtWidgets import QApplication, QWidget
-    from qdeck_520 import Window
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
+    from qdeck_520 import Window, main
 except ImportError:
     Window = None
 
@@ -18,6 +18,34 @@ class WindowShortcutTests(unittest.TestCase):
     def setUpClass(cls):
         with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}):
             cls.app = QApplication.instance() or QApplication([])
+
+    def test_tray_single_click_toggles_and_other_events_do_not(self):
+        window = SimpleNamespace(quitting=False, reveal=Mock(), minimize_to_tray=Mock(),
+                                 isVisible=Mock(return_value=False), isMinimized=Mock(return_value=False))
+        window.toggle_window = lambda: Window.toggle_window(window)
+        why = QSystemTrayIcon.ActivationReason
+        Window.tray_activated(window, why.Trigger)
+        window.reveal.assert_called_once()
+        window.isVisible.return_value = True
+        Window.tray_activated(window, why.DoubleClick)
+        Window.tray_activated(window, why.Context)
+        window.minimize_to_tray.assert_not_called()
+        Window.tray_activated(window, why.Trigger)
+        window.minimize_to_tray.assert_called_once()
+        window.isMinimized.return_value = True
+        Window.tray_activated(window, why.Trigger)
+        self.assertEqual(window.reveal.call_count, 2)
+
+    def test_cancelled_elevation_never_opens_a_window_or_signals_an_instance(self):
+        with (patch("qdeck_520.qdeck_windows.is_admin", return_value=False),
+              patch("qdeck_520.qdeck_windows.elevate_and_exit", return_value=5) as elevate,
+              patch("qdeck_520.QApplication") as app,
+              patch("qdeck_520.qdeck_windows.signal_existing_instance") as signal):
+            for args in ([], ["--tray"]):
+                self.assertEqual(main(args), 0)
+            self.assertEqual(elevate.call_count, 2)
+            app.assert_not_called()
+            signal.assert_not_called()
 
     def test_close_exits_even_when_tray_is_available(self):
         window = SimpleNamespace(exit_allowed=False, tray=Mock(), shutdown=Mock())

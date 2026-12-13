@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-APP_VERSION = "5.36.2"
+APP_VERSION = "5.36.3"
 
 
 def arguments(argv):
@@ -256,7 +256,6 @@ class Window(QWidget):
         self.sample_ready.connect(self.on_sample, Qt.ConnectionType.QueuedConnection)
         title = f"QDeck {APP_VERSION}"
         self.setWindowTitle(f"{title} · PL1 测试版" if qdeck_cpu_pl1_test.enabled() else title)
-        self.setWindowIcon(self.app_icon())
         self.restore_window_layout()
         self.set_theme(self.cfg.get("ui", "color_mode", default="system"), persist=False)
         self.build()
@@ -590,6 +589,8 @@ class Window(QWidget):
         app.setPalette(q)
         QPixmapCache.clear()
         self.refresh_style()
+        if not persist:
+            self.setWindowIcon(self.app_icon())
         if persist:
             self.search.setIcon(glyph_icon("search", palette["muted"]))
             self.cfg.set(chosen, "ui", "color_mode")
@@ -599,8 +600,9 @@ class Window(QWidget):
                 self.update_nav_icon(tab)
             for plot in self.findChildren(Plot):
                 plot.update()
-            for icon in self.findChildren(OverviewIcon):
-                icon.update()
+            for kind in (OverviewIcon, BatteryIcon, PeripheralControl, TraceSwatch):
+                for icon in self.findChildren(kind):
+                    icon.update()
             if OVERVIEW in self.pages:
                 self.details_button.setIcon(glyph_icon("model", self.theme_colors["accent"]))
                 self.ec_button.setIcon(glyph_icon("ec", self.theme_colors["accent"]))
@@ -1541,9 +1543,18 @@ class Window(QWidget):
 
         menu.aboutToShow.connect(refresh_actions)
         self.tray.setContextMenu(menu)
-        self.tray.activated.connect(lambda why: self.reveal() if why ==
-                                    QSystemTrayIcon.ActivationReason.Trigger else None)
+        self.tray.activated.connect(self.tray_activated)
         self.tray.show()
+
+    def tray_activated(self, reason):
+        if reason != QSystemTrayIcon.ActivationReason.Trigger or self.quitting:
+            return
+        modal = QApplication.activeModalWidget()
+        if modal is not None:
+            modal.raise_()
+            modal.activateWindow()
+            return
+        self.toggle_window()
 
     def show_toast(self, message, *, duration=3200, icon=None):
         if self.notification:
@@ -1644,18 +1655,23 @@ class Window(QWidget):
                 QTimer.singleShot(0, self, lambda: self.isMinimized() and self.minimize_to_tray())
 
     def reveal(self):
+        if self.notification and not self.isVisible():
+            self.notification.close()
         self.next_battery = 0
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.show()
         self.raise_()
         self.activateWindow()
 
+    def toggle_window(self):
+        if self.isVisible() and not self.isMinimized():
+            self.minimize_to_tray()
+        else:
+            self.reveal()
+
     def on_hotkey(self, name):
         if name == "toggle_window":
-            if self.isVisible() and not self.isMinimized():
-                self.minimize_to_tray()
-            else:
-                self.reveal()
+            self.toggle_window()
         elif name == "minimize_tray":
             self.minimize_to_tray()
         elif name == "toggle_fullscreen":
@@ -1997,15 +2013,15 @@ class Window(QWidget):
 
     def reset_icon(self):
         Path(qdeck_data.custom_icon_path()).unlink(missing_ok=True)
-        self.cfg.set(False, "ui", "classic_icon", save=False)
-        self.cfg.set(True, "ui", "qt_default_icon")
+        self.cfg.set(False, "ui", "classic_icon")
         self.refresh_icon()
 
     def refresh_icon(self):
         icon = self.app_icon()
         self.setWindowIcon(icon)
-        self.icon_preview.setPixmap(icon.pixmap(48, 48))
-        if self.tray:
+        if hasattr(self, "icon_preview"):
+            self.icon_preview.setPixmap(icon.pixmap(48, 48))
+        if getattr(self, "tray", None):
             self.tray.setIcon(icon)
         if hasattr(self, "pin_refresh"):
             self.pin_refresh.start()
@@ -3013,9 +3029,16 @@ class Window(QWidget):
             os_status += f" · 最近 {recent:%Y-%m-%d %H:%M:%S}"
         lines = [os_status]
         if self.ec:
-            lines.append(f"EC 工具 · 读取失败 {self.ec.read_fail_count} 次，写入失败 {self.ec.fail_count} 次")
+            lines.append(f"EC 工具 · 读取失败 {self.ec.read_fail_count} 次，写入失败 {self.ec.fail_count} 次，"
+                         f"读回确认异常 {self.ec.confirm_fail_count} 次")
+            if self.ec.last_fan_check and self.ec.last_fan_check not in self.ec.probe_msg:
+                lines.append(self.ec.last_fan_check)
             if self.ec.last_probe_failure:
                 stamp, operation, reg, source, detail = self.ec.last_probe_failure
+                if detail in self.ec.probe_msg:
+                    detail = self.ec.probe_msg
+                elif self.ec.last_fan_check and self.ec.last_fan_check in self.ec.probe_msg:
+                    lines.append(self.ec.probe_msg)
                 lines.append(f"{stamp:%m-%d %H:%M:%S}  {operation} {reg} · {source} · {detail}")
         if getattr(self.worker, "ec_fused", False):
             result = getattr(self.worker, "ec_fuse_result", None)
@@ -3144,8 +3167,10 @@ def main(argv=None, startup=None):
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     if not options.dry_run and not qdeck_windows.is_admin():
-        qdeck_windows.elevate_and_exit()
-        options.dry_run = True
+        # Success exits this process. A declined or failed launch must not
+        # create a read-only window or signal an existing tray instance.
+        result = qdeck_windows.elevate_and_exit()
+        return 0 if result == 5 else 1
     # Avoid DirectWrite scanning the installed CJK fallback fonts for mixed
     # Chinese and monospace labels. Respect custom Qt platform selections.
     qt_args = [sys.argv[0]]

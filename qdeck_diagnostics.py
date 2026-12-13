@@ -288,7 +288,11 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
             add("写入次数", getattr(ec, "write_count", 0))
             add("写入失败次数", getattr(ec, "fail_count", 0))
             add("读取失败次数", getattr(ec, "read_fail_count", 0))
-            add("启动自检", getattr(ec, "probe_msg", "未知"))
+            add("读回确认异常次数", getattr(ec, "confirm_fail_count", 0))
+            add("启动自检", getattr(ec, "startup_probe_msg", "未知"))
+            add("当前控制状态", getattr(ec, "probe_msg", "未知"))
+            if getattr(ec, "last_fan_check", ""):
+                add("最近异常读回", ec.last_fan_check)
             add("上次错误", getattr(ec, "last_error", "") or "无")
         else:
             add("状态", "未初始化")
@@ -296,9 +300,9 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
         Log.exception("diag/ec")
     if getattr(worker, "ec_fused", False):
         result = getattr(worker, "ec_fuse_result", None)
-        add("EC 保护", "已确认自动调度" if result else "自动调度未确认" if result is False else "正在恢复")
+        add("ACPI 超时保护", "已确认自动调度" if result else "自动调度未确认" if result is False else "正在恢复")
     else:
-        add("EC 保护", "未触发")
+        add("ACPI 超时保护", "未触发")
 
     lines.append("")
     lines.append("【配置要点】")

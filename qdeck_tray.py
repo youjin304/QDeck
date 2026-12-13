@@ -63,8 +63,7 @@ def icon_path(cfg):
         classic = qdeck_data.find_asset("qdeck-classic.ico")
         if classic:
             return classic
-    legacy = "" if cfg.get("ui", "qt_default_icon") else os.path.join(qdeck_data.icons_dir(), "icon.ico")
-    for path in (qdeck_data.custom_icon_path(), legacy, qdeck_data.find_asset("qdeck-shell.ico", "fancontrol.ico")):
+    for path in (qdeck_data.custom_icon_path(), qdeck_data.find_asset("qdeck-shell.ico", "fancontrol.ico")):
         if path and os.path.isfile(path):
             return path
     return ""

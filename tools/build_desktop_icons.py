@@ -10,32 +10,16 @@ from PySide6.QtSvg import QSvgRenderer
 DATA = Path(__file__).resolve().parents[1] / "data"
 SIZES = (16, 20, 24, 28, 32, 36, 40, 48, 64, 80, 96, 128, 256)
 
-FRAME = """
-<defs>
-  <linearGradient id="case" x1="0" y1="0" x2="0.65" y2="1">
-    <stop stop-color="#384557"/><stop offset="0.43" stop-color="#192133"/>
-    <stop offset="1" stop-color="#080e1b"/>
-  </linearGradient>
-  <linearGradient id="edge" x1="0" y1="0" x2="0.4" y2="1">
-    <stop stop-color="#94a4b9"/><stop offset="0.5" stop-color="#2b364b"/>
-    <stop offset="1" stop-color="#526582"/>
-  </linearGradient>
-  <linearGradient id="metal" x1="0.1" y1="0" x2="0.55" y2="1">
-    <stop stop-color="#ffffff"/><stop offset="0.47" stop-color="#eaf4ff"/>
-    <stop offset="0.52" stop-color="#c8dbf0"/><stop offset="1" stop-color="#879eba"/>
-  </linearGradient>
-  <linearGradient id="light" x1="0" y1="0" x2="0.8" y2="1">
-    <stop stop-color="#8ffdf6"/><stop offset="0.55" stop-color="#11dfff"/>
-    <stop offset="1" stop-color="#0289fa"/>
-  </linearGradient>
-</defs>
-<rect x=".25" y=".25" width="23.5" height="23.5" rx="5.2" fill="url(#case)" stroke="url(#edge)" stroke-width=".5"/>
-"""
-
+# One continuous mark. A fine pale edge separates it from dark backgrounds.
 MARK = """
-<path d="M3 8.9 8.3 3.6H17L21 7.6V14L18.3 16.7 15.7 14.1 17.5 12.3V9L15.6 7.1H9.8L6.5 10.4V14L9.1 16.6H11.6L15.2 20.2H7.6L3 15.6Z" fill="url(#metal)"/>
-<path d="M9.3 11.5H14.4L23 20.2H17.9Z" fill="url(#light)"/>
-<path d="M3 8.9 6.5 10.4V14L3 15.6Z" fill="#a3bdd8"/>
+<path fill="#2961D6" stroke="#EFF5FF" stroke-width=".85" stroke-linejoin="round"
+      fill-rule="evenodd" d="
+    M11.4 1C4.7 1 1 4.7 1 11.4S4.7 21.8 11.4 21.8
+    Q15 21.8 17.4 20.3L19.6 22.5H23V19.1L20.45 16.55
+    Q21.8 14.3 21.8 11.4C21.8 4.7 18.1 1 11.4 1Z
+    M11.4 5.8C7.55 5.8 5.8 7.55 5.8 11.4S7.55 17 11.4 17
+    Q12.75 17 13.7 16.6L10.45 13.35V10.35H14.25L16.8 12.9
+    Q17 12.3 17 11.4C17 7.55 15.25 5.8 11.4 5.8Z"/>
 """
 
 
@@ -67,4 +51,4 @@ def save_ico(images):
 
 
 if __name__ == "__main__":
-    save_ico({size: render(FRAME + MARK, size) for size in SIZES})
+    save_ico({size: render(MARK, size) for size in SIZES})
