@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, QTimer, Qt
-from PySide6.QtWidgets import QApplication, QFormLayout, QHBoxLayout
+from PySide6.QtWidgets import QApplication, QFormLayout, QHBoxLayout, QVBoxLayout, QWidget
 
 from qdeck_dialogs import MessageDialog, dialog_file
 
@@ -125,8 +125,14 @@ def _offer_restart(window, name):
 
 
 def graphics_settings(window):
-    frame, box = card("显卡模式 · 实验性")
-    info = label("按固件能力检测可用模式。无需启动原厂控制台。", "muted")
+    frame = QWidget()
+    columns = QHBoxLayout(frame)
+    columns.setContentsMargins(0, 0, 0, 0)
+    columns.setSpacing(12)
+    panel, box = card()
+    columns.addWidget(panel, 3)
+    box.addWidget(label("显卡模式 · 实验性", "section"))
+    info = label("检测本机支持的显卡模式，切换后可能需要重启。", "muted")
     info.setWordWrap(True)
     box.addWidget(info)
     connect = ActionButton("检测显卡模式")
@@ -228,9 +234,10 @@ def graphics_settings(window):
         item.setEnabled(False)
         item.clicked.connect(lambda checked=False, mode=key: request(mode))
 
-    box.addSpacing(SECTION_GAP)
+    panel, box = card()
+    columns.addWidget(panel, 2)
     box.addWidget(label("Windows 内屏输出", "section"))
-    status = label("检测 Windows 是否可以切换内屏输出。", "muted")
+    status = label("检查内屏是否支持切换输出显卡。", "muted")
     status.setWordWrap(True)
     box.addWidget(status)
     state = MuxState("unavailable")

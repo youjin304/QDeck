@@ -36,10 +36,17 @@ def build_mux(output_dir, *, force=False):
                     [Path(__file__).resolve().with_name("DisplayMux.cs")], references, force)
 
 
+def build_keyboard_guard(output_dir, *, force=False):
+    native = Path(__file__).resolve().parent
+    return _compile(Path(output_dir) / "QDeck.Keyboard.exe",
+                    [native / "Keyboards.cs", native / "KeyboardLease.cs", native / "KeyboardFilter.cs", native / "KeyboardGuard.cs"],
+                    ["System.Windows.Forms.dll"], force, kind="winexe")
+
+
 def build_sampling(output_dir, *, force=False):
     native = Path(__file__).resolve().parent
     sources = [native / name for name in ("Sampling.cs", "CpuMetrics.cs", "GpuMetrics.cs", "HardwareMonitor.cs", "Chipset.cs",
-                                          "SamplingHost.cs", "StartupTray.cs", "FirmwareReader.cs",
+                                          "SamplingHost.cs", "Keyboards.cs", "KeyboardFilter.cs", "StartupTray.cs", "FirmwareReader.cs",
                                           "DisplaySwitch.cs", "WindowsDisplayIo.cs")]
     references = ["System.Management.dll", native.parent / "data/LibreHardwareMonitorLib.dll"]
     # The parent supplies both pipes. Do not allocate a Windows console for them.
@@ -66,7 +73,25 @@ def _desktop_style(native, output_dir):
         raise ValueError("Unsupported desktop schema")
     labels = {page["id"]: page["label"] for page in spec["pages"]}
     lines = ["using System.Drawing;", "namespace QDeck.Desktop { internal static class DesktopStyle {"]
-    for page in ("overview", "history"):
+    # Read the literal presets without importing the Windows control stack.
+    import ast
+    tree = ast.parse((native.parent / "qdeck_config.py").read_text(encoding="utf-8"))
+    config = next(node.value for node in tree.body if isinstance(node, ast.AnnAssign)
+                  and getattr(node.target, "id", None) == "DEFAULT_CONFIG")
+    presets = ast.literal_eval(next(value for key, value in zip(config.keys, config.values)
+                                    if isinstance(key, ast.Constant) and key.value == "mode_curves"))
+    names = ast.literal_eval(next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                                  and getattr(node.targets[0], "id", None) == "MODE_ORDER"))
+    lines.append("internal static readonly string[] Modes = {" + ", ".join(map(json.dumps, names)) + "};")
+    lines.append("internal static readonly Point[][] Curves = {")
+    for name in names:
+        for chip in ("cpu", "gpu"):
+            points = presets[name][chip]
+            if not points or any(b[0] <= a[0] for a, b in zip(points, points[1:])):
+                raise ValueError(f"Invalid curve: {name}/{chip}")
+            lines.append("new Point[] {" + ", ".join(f"new Point({x}, {y})" for x, y in points) + "},")
+    lines.append("};")
+    for page in ("overview", "fans", "history"):
         lines.append(f"internal const string {page.title()} = {json.dumps(labels[page])};")
     for key in ("bg", "card", "text", "muted", "accent", "on_accent", "line", "cpu", "gpu"):
         name = key.title().replace("_", "")
@@ -85,11 +110,12 @@ def build_monitor(output_dir, *, force=False):
     """Standalone simulated desktop. Excludes the firmware and hardware controller."""
     native = Path(__file__).resolve().parent
     sources = [native / name for name in ("Sampling.cs", "CpuMetrics.cs", "GpuMetrics.cs",
-                                          "StartupTray.cs", "Monitor.cs", "MonitorView.cs")]
+                                          "StartupTray.cs", "Monitor.cs", "MonitorView.cs", "FanView.cs",
+                                          "FanConfig.cs", "FanEditor.cs")]
     sources.append(_desktop_style(native, output_dir))
     icon = native.parent / "data/qdeck-shell.ico"
     return _compile(Path(output_dir) / "QDeck.Monitor.exe", sources,
-                    ["System.Management.dll", "System.Drawing.dll", "System.Windows.Forms.dll"],
+                    ["System.Management.dll", "System.Drawing.dll", "System.Windows.Forms.dll", "System.Web.Extensions.dll"],
                     force, kind="winexe", icon=icon)
 
 
@@ -103,11 +129,13 @@ if __name__ == "__main__":
     print(executable, flush=True)
     if options.smoke:
         project = Path(__file__).resolve().parents[1]
-        check = project / "build/536/native-check"
+        check = project / "build/5365/native-check"
         check.mkdir(parents=True, exist_ok=True)
         copy = check / executable.name
         if executable != copy:
             shutil.copy2(executable, copy)
         smoke = _compile(check / "Smoke.exe", [project / "tests/MonitorSmoke.cs"],
                          [copy, "System.Windows.Forms.dll", "System.Drawing.dll"], True)
-        subprocess.run([str(smoke)], cwd=check, check=True, timeout=55)
+        with TemporaryDirectory(dir=check) as user:
+            subprocess.run([str(smoke)], cwd=check, check=True, timeout=55,
+                           env=dict(os.environ, APPDATA=user, LOCALAPPDATA=user, TEMP=user, TMP=user))

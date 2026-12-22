@@ -11,7 +11,7 @@ using System.Windows.Forms;
 using QDeck.Sampling;
 
 [assembly: AssemblyTitle("QDeck 温控监控 · 模拟版")]
-[assembly: AssemblyVersion("5.36.2.0")]
+[assembly: AssemblyVersion("5.36.5.0")]
 
 namespace QDeck.Desktop
 {
@@ -63,7 +63,7 @@ namespace QDeck.Desktop
 
         public MonitorWindow()
         {
-            Text = "QDeck 5.36.2  ·  温控监控  ·  模拟版";
+            Text = "QDeck 5.36.5  ·  温控监控  ·  模拟版";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             StartPosition = FormStartPosition.CenterScreen;
         }
@@ -78,6 +78,7 @@ namespace QDeck.Desktop
         {
             var menu = new ContextMenuStrip();
             menu.Items.Add("温控概览", null, delegate { Reveal(false); });
+            menu.Items.Add("风扇曲线", null, delegate { Reveal(false, true); });
             menu.Items.Add("温控历史", null, delegate { Reveal(true); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, delegate { Close(); });
@@ -106,14 +107,15 @@ namespace QDeck.Desktop
             Post(delegate {
                 if (closing) return;
                 if (action == "menu") ShowMenu();
-                else Reveal(history);
+                else if (Visible && WindowState != FormWindowState.Minimized && HasTray) Hide();
+                else Reveal(history, fans);
             });
         }
 
-        public void Reveal(bool showHistory)
+        public void Reveal(bool showHistory, bool showFans = false)
         {
             if (overview == null) BuildView();
-            SelectPage(showHistory);
+            SelectPage(showHistory, showFans);
             Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate();
@@ -123,13 +125,13 @@ namespace QDeck.Desktop
         {
             base.OnResize(args);
             if (WindowState == FormWindowState.Minimized && HasTray) Hide();
-            overviewVisible = Visible && !history && WindowState != FormWindowState.Minimized;
+            overviewVisible = Visible && !history && !fans && WindowState != FormWindowState.Minimized;
         }
 
         protected override void OnVisibleChanged(EventArgs args)
         {
             base.OnVisibleChanged(args);
-            overviewVisible = Visible && !history && WindowState != FormWindowState.Minimized;
+            overviewVisible = Visible && !history && !fans && WindowState != FormWindowState.Minimized;
         }
 
         private void Collect()

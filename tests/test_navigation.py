@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from qdeck_desktop import DESKTOP
+from qdeck_desktop import DESKTOP, destinations
 
 try:
     from PySide6.QtCore import QPointF, Qt
@@ -30,6 +30,35 @@ class NavigationTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(self.app.setProperty, "qdeckMotion", self.app.property("qdeckMotion"))
         self.app.setProperty("qdeckMotion", True)
+
+    def test_memory_tooltips(self):
+        from PySide6.QtWidgets import QVBoxLayout
+        layout = QVBoxLayout()
+        for kind in ("ram", "pagefile", "gpu"):
+            group = Window.usage_meter(None, layout, kind, kind)
+            Window.update_usage(group, 1 << 30, 4 << 30, 405 if kind == "gpu" else None)
+            self.assertEqual(group[0].text(), "25%")
+            for part in group:
+                self.assertIn("剩余 3.0 GB", part.toolTip())
+                self.assertEqual("405 MHz" in part.toolTip(), kind == "gpu")
+            Window.update_usage(group, None, 0)
+            self.assertNotIn("3.0 GB", group[1].toolTip())
+            self.assertEqual("未启用页面文件" in group[1].toolTip(), kind == "pagefile")
+
+    def test_default_palette_contrast(self):
+        def luminance(rgb):
+            values = [v / 255 for v in bytes.fromhex(rgb[1:])]
+            return sum(w * (v / 12.92 if v <= .04045 else ((v + .055) / 1.055)**2.4)
+                       for v, w in zip(values, (.2126, .7152, .0722)))
+        for theme in DESKTOP["themes"].values():
+            def contrast(a, b):
+                lo, hi = sorted((luminance(theme[a]), luminance(theme[b])))
+                return (hi + .05) / (lo + .05)
+            for ink in ("text", "muted", "accent", "ram", "gpu", "pagefile", "warning"):
+                self.assertGreaterEqual(contrast(ink, "card"), 4.5, ink)
+            for ink in ("ram", "gpu", "pagefile"):
+                self.assertGreaterEqual(contrast(ink, ink + "_track"), 3)
+            self.assertGreaterEqual(contrast("accent", "on_accent"), 4.5)
 
     def test_dock_keeps_click_targets_and_retargets_highlight(self):
         dock = Dock(lambda: colors("light"))
@@ -205,7 +234,45 @@ class NavigationTests(unittest.TestCase):
         self.assertIsNone(panel.route)
         self.app.processEvents()
         QTest.keyClick(panel.query, Qt.Key.Key_Return)
-        self.assertEqual(panel.route, ("settings", "graphics"))
+        self.assertEqual(panel.route, ("dialogs", "graphics"))
+
+    def test_moved_controls_have_search_targets_outside_settings(self):
+        for query, key, group in (("只读", "control", "风扇"), ("显卡", "graphics", "概览")):
+            section, item = next(destinations(query))
+            self.assertEqual((section, item["id"], item["group"]), ("dialogs", key, group))
+            self.assertNotIn(key, {entry["id"] for entry in DESKTOP["settings"]})
+
+    def test_fan_hover_tracks_curve_and_drag_without_editing_presets(self):
+        plot = CurvePlot(lambda: colors("light"), lambda: "C", "cpu")
+        plot.resize(400, 260)
+        original = [[40, 20], [80, 90]]
+        plot.load(original, False)
+        r = plot.bounds()
+        plot.hover = plot.point_at(60, 10)
+        self.assertEqual(plot.hover_value(r), (60, 55))
+        plot.hover = plot.point_at(40, 20)
+        self.assertEqual(plot.hover_value(r), [40, 20])
+        self.assertEqual(plot.points, original)
+        plot.load(original, True)
+        plot.drag = 1
+        self.assertEqual(plot.hover_value(r), [80, 90])
+        plot.deleteLater()
+
+    def test_trend_shows_matching_temperature_and_measured_rpm(self):
+        from qdeck_widgets import TemperatureTrend
+        from qdeck_ec import History
+        history = History()
+        for i in range(52):
+            history.add(i, i + 1, 25, 30, 2000 + i, 3000 + i)
+        recent = history.recent(48)
+        self.assertEqual(len(recent), 48)
+        for chip, temp, rpm in (("CPU", "4 C", "2,004"), ("GPU", "5 C", "3,004")):
+            trend = TemperatureTrend(chip, lambda: colors("dark"), lambda v: f"{v} C")
+            trend.set_samples(recent)
+            first, second = trend.readout(0)
+            self.assertEqual(first, recent[0][0].strftime("%H:%M:%S") + "  " + temp)
+            self.assertIn(rpm, second)
+            trend.deleteLater()
 
     def test_shell_icons(self):
         assets = Path(__file__).resolve().parents[1] / "data"

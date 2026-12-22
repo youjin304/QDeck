@@ -83,6 +83,9 @@ namespace QDeck.Sampling
         private bool stopping;
         private CpuMetrics cpu;
         private GpuMetrics gpu;
+        // The pipe dispatches queries serially. Share the NVML session with
+        // explicit temperature/power-limit requests and dispose it in one place.
+        internal GpuMetrics Gpu { get { return gpu ?? (gpu = new GpuMetrics()); } }
         private readonly Stopwatch zoneAge = new Stopwatch();
         private double? zone, chipsetZone;
 
@@ -201,9 +204,7 @@ namespace QDeck.Sampling
                 }
                 else
                 {
-                    if (gpu == null)
-                        gpu = new GpuMetrics();
-                    gpu.Read(sample, historyOnly);
+                    Gpu.Read(sample, historyOnly);
                 }
             }
             catch (Exception) {}

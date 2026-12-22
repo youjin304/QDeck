@@ -16,6 +16,38 @@ namespace QDeck.Desktop
         private int WidthUnits { get { return (int)(ClientSize.Width / scale); } }
         private int HeightUnits { get { return (int)(ClientSize.Height / scale); } }
 
+        private Rectangle compactBounds;
+
+        protected override bool ProcessCmdKey(ref Message message, Keys keys)
+        {
+            if (fans && keys == (Keys.Control | Keys.S) && drag < 0)
+            {
+                SaveLocal();
+                return true;
+            }
+            if (drag >= 0 && (keys == Keys.Escape || keys == Keys.F11))
+            {
+                Capture = false;
+                return true;
+            }
+            bool full = FormBorderStyle == FormBorderStyle.None;
+            if (keys != Keys.F11 && !(full && keys == Keys.Escape))
+                return base.ProcessCmdKey(ref message, keys);
+            if (full)
+            {
+                FormBorderStyle = FormBorderStyle.FixedSingle;
+                Bounds = compactBounds;
+            }
+            else
+            {
+                compactBounds = Bounds;
+                var screen = Screen.FromControl(this);
+                FormBorderStyle = FormBorderStyle.None;
+                Bounds = screen.Bounds;
+            }
+            return true;
+        }
+
         private void BuildView()
         {
             using (Graphics g = CreateGraphics()) scale = g.DpiX / 96f;
@@ -29,9 +61,13 @@ namespace QDeck.Desktop
             metric = new Font("Segoe UI", 24f, FontStyle.Bold);
             number = new Font("Consolas", 10.5f);
             ClientSize = new Size(Px(974), Px(580));
-            MinimumSize = SizeFromClientSize(new Size(Px(770), Px(520)));
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            var area = Screen.FromControl(this).WorkingArea;
+            Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
             overview = ActionButton(DesktopStyle.Overview, 138, delegate { SelectPage(false); });
-            timeline = ActionButton(DesktopStyle.History, 220, delegate { SelectPage(true); });
+            fanPage = ActionButton(DesktopStyle.Fans, 220, delegate { SelectPage(false, true); });
+            timeline = ActionButton(DesktopStyle.History, 302, delegate { SelectPage(true); });
             theme = ActionButton("深色", WidthUnits - 100, delegate { ToggleTheme(); });
             theme.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         }
@@ -52,13 +88,16 @@ namespace QDeck.Desktop
         {
             dark = !dark;
             theme.Text = dark ? "浅色" : "深色";
-            SelectPage(history);
+            SelectPage(history, fans);
         }
 
-        private void SelectPage(bool showHistory)
+        private void SelectPage(bool showHistory, bool showFans = false)
         {
+            if (drag >= 0) Capture = false;
             history = showHistory;
-            overviewVisible = Visible && !history && WindowState != FormWindowState.Minimized;
+            fans = showFans && !history;
+            UpdateFanButtons();
+            overviewVisible = Visible && !history && !fans && WindowState != FormWindowState.Minimized;
             ground = DesktopStyle.Bg(dark);
             surface = DesktopStyle.Card(dark);
             ink = DesktopStyle.Text(dark);
@@ -75,7 +114,8 @@ namespace QDeck.Desktop
             }
             foreach (Button button in Controls)
             {
-                bool selected = button == (history ? timeline : overview);
+                bool selected = button == (history ? timeline : fans ? fanPage : overview)
+                    || (fans && IsFanSelection(button));
                 button.BackColor = selected ? accent : surface;
                 button.ForeColor = selected ? DesktopStyle.OnAccent(dark) : ink;
                 button.FlatAppearance.MouseOverBackColor = selected ? accent : line;
@@ -181,9 +221,14 @@ namespace QDeck.Desktop
             {
                 using (var brush = new SolidBrush(surface)) g.FillRectangle(brush, 0, 0, ClientSize.Width, Px(64));
                 Label(g, "QDeck", headline, ink, 26, 11, 106, 42);
-                Label(g, "模拟模式", normal, accent, w-304, 20, 94, 24, true);
+                if (!fans || w > 870) Label(g, "模拟模式", normal, accent, w-304, 20, 94, 24, true);
             }
             var data = current == null || failed ? new Sampling.Sample() : current.Data;
+            if (fans)
+            {
+                PaintFans(g, data, w, h);
+                return;
+            }
             Label(g, history ? "温控历史" : "温控概览", headline, ink, 26, 78, 230, 42);
             string battery = data.Battery.HasValue ? data.Battery + "%" : "";
             if (data.Ac.HasValue) battery += data.Ac == 1 ? "  已接电源" : "  电池供电";

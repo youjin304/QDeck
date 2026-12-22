@@ -4,7 +4,7 @@ import os
 import re
 
 from PyInstaller.utils.win32 import versioninfo
-from native.build import build_mux, build_sampling
+from native.build import build_mux, build_sampling, build_keyboard_guard
 from qdeck_probe_files import PROBE_ASSEMBLIES, PROBE_PLUGINS
 from qdeck_updates import version_parts
 
@@ -29,6 +29,7 @@ resources = [(str(assets / name), "data") for name in
              ("qdeck-shell.ico", "qdeck-classic.ico",
               "fancontrol.ico", "LibreHardwareMonitorLib.dll", "nbfc.exe", "desktop.json")]
 resources.append((str(build_mux(Path(workpath) / "native", force=True)), "data"))
+resources.append((str(build_keyboard_guard(Path(workpath) / "native", force=True)), "data"))
 resources.append((str(build_sampling(Path(workpath) / "native", force=True)), "data"))
 probe_assets = root / "build_setup"
 resources.extend((str(probe_assets / name), "data") for name in ("ec-probe.exe", *PROBE_ASSEMBLIES)

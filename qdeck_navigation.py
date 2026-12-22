@@ -150,8 +150,16 @@ class Tile(QAbstractButton):
         bottom = DOCK["peak"] + 3
         with QPainter(self) as p:
             p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+            if active and self.dock.effect and motion_enabled():
+                wave = (1 - cos(self.dock.phase * pi / 32)) / 2
+                if self.dock.effect == 1:
+                    p.setOpacity(1 - .38 * wave)
+                else:
+                    p.translate(0, -2.5 * wave)
             icon = self.icon().pixmap(64, 64)
             p.drawPixmap(QRectF(left, bottom - size, size, size), icon, QRectF(icon.rect()))
+            p.resetTransform()
+            p.setOpacity(1)
             p.setPen(QColor(ink))
             p.drawText(self.rect().adjusted(0, bottom + 1, 0, -3), Qt.AlignmentFlag.AlignCenter, self.text())
             if self.hasFocus() and self.window().isActiveWindow():
@@ -176,6 +184,9 @@ class Dock(Navigation):
         super().__init__()
         self.palette_colors = palette_colors
         self.setMouseTracking(True)
+        self.effect = 0
+        self.phase = 0
+        self.pulse = None
         self.tiles = []
         self.buttons.setSpacing(2)
         self.buttons.setContentsMargins(0, 0, 0, 0)
@@ -233,7 +244,33 @@ class Dock(Navigation):
         self.pointer = None
         self.apply_zoom(0.0)
 
+    def set_effect(self, effect):
+        self.effect = effect
+        self.phase = 0
+        if self.pulse:
+            self.pulse.stop()
+        if effect and motion_enabled() and self.isVisible():
+            if self.pulse is None:
+                self.pulse = QTimer(self, interval=50)
+                self.pulse.timeout.connect(self.advance_effect)
+            self.pulse.start()
+        if self.selected:
+            self.selected.update()
+
+    def advance_effect(self):
+        if self.window().isMinimized() or not motion_enabled():
+            return
+        self.phase = (self.phase + 1) % 64
+        if self.selected:
+            self.selected.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.set_effect(self.effect)
+
     def hideEvent(self, event):
+        if self.pulse:
+            self.pulse.stop()
         self.reset_zoom()
         super().hideEvent(event)
 

@@ -123,12 +123,14 @@ class SamplingHost:
         frame.FirmwareReady = frame.Cpu is not None and frame.Gpu is not None
         return frame
 
-    def metrics(self, frame, *, history_only=False, skip_gpu_metrics=False):
+    def metrics(self, frame, *, history_only=False, skip_gpu_metrics=False, keep_pages=False):
         present = any(value is not None for value in
                       (frame.Cpu, frame.Gpu, frame.CpuFan, frame.GpuFan, frame.SystemFan))
         command = "metrics zone" if present else "metrics skip"
         if history_only:
             command += " history"
+        if keep_pages:
+            command += " keep-pages"
         if frame.GpuDisabled or skip_gpu_metrics:
             command += " no-gpu"
         values = self.request(command).split(" ")
@@ -173,6 +175,34 @@ def sampler(profile=None):
         if _host is None:
             _host = SamplingHost(options)
         return _host
+
+
+def keyboard_groups():
+    host = _host
+    if host is not None and host.process.poll() is None:
+        try:
+            inside, outside, ready = host.request("keyboards").split()
+            if ready == "filter":
+                return int(inside), int(outside), "filter"
+            return int(inside), int(outside), None if ready == "unsupported" else ready == "yes"
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def touchpad_state(fallback):
+    """Reuse the active session only. Older hosts lack the touchpad command."""
+    host = _host
+    if host is not None and host.process.poll() is None:
+        try:
+            state = host.request("touchpad")
+            if state in ("on", "off"):
+                return state == "on"
+            if state == "unknown":
+                return None
+        except (OSError, ValueError):
+            pass
+    return fallback()
 
 
 def sampling_process():

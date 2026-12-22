@@ -17,7 +17,7 @@ CONFIG_VERSION = 6
 DEFAULT_CONFIG: dict = {
     "version": CONFIG_VERSION,
     "window": {"geometry": "", "zoomed": False},
-    "mem": {"trim_on_start": False, "light_gpu": False},
+    "mem": {"trim_on_start": False, "light_gpu": False, "keep_sampler_pages": False},
     #: 温度显示单位：C = 摄氏度（默认），F = 华氏度。
     #: 内部计算与存储永远是摄氏度，只有显示和输入时才换算。
     "temp_unit": "C",

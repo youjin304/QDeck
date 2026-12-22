@@ -433,6 +433,7 @@ class KeyBlocker:
         self.blocked_count = 0
         #: 按键诊断：钩子线程往里塞，UI 线程读。开着才记（免得白占开销）
         self.monitor = False
+        self.clean_until = 0.0
         self.recent: deque = deque(maxlen=60)
 
     # ---------- 对外的开关 ----------
@@ -459,9 +460,20 @@ class KeyBlocker:
             want = any(self._opts.values())
         if want:
             self._ensure_running()
-        elif not self.monitor:
+        elif not self.monitor and not self.clean_until:
             self.stop()
         return want
+
+    def start_cleaning(self, deadline):
+        if not self._ensure_running():
+            return False
+        self.clean_until = deadline
+        return True
+
+    def end_cleaning(self):
+        self.clean_until = 0.0
+        if not self.monitor and not self.active():
+            self.stop()
 
     def start_monitor(self) -> bool:
         """按键诊断：只记录、不拦截。没开屏蔽时也会把钩子装上。"""
@@ -473,7 +485,7 @@ class KeyBlocker:
         self.monitor = False
         with self._lock:
             still = any(self._opts.values())
-        if not still:
+        if not still and not self.clean_until:
             self.stop()
 
     def take_recent(self, limit: int = 20) -> list:
@@ -604,6 +616,9 @@ class KeyBlocker:
             if nCode == HC_ACTION:
                 msg = int(wParam) if wParam else 0
                 if msg in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
+                    # Expire even if the UI timer is delayed or the window is hidden.
+                    if self.clean_until and time.monotonic() < self.clean_until:
+                        return 1
                     kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
                     # 按键诊断：只往 deque 里塞一个元组，不做任何运算/IO
                     if self.monitor:

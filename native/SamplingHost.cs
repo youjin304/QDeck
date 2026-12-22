@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Management;
+using Microsoft.Win32;
 using System.Threading;
 
 namespace QDeck.Sampling
@@ -17,7 +18,24 @@ namespace QDeck.Sampling
         private FirmwareReader reader;
         private HardwareMonitor monitor;
         private StartupTray tray;
-        private GpuMetrics gpu;
+        private int warmupSamples;
+        private bool keepPages;
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern bool K32EmptyWorkingSet(IntPtr process);
+
+        // Startup touches driver and JIT pages that steady sampling seldom needs.
+        // Do this once, after replying and arming the timer. Never trim per tick.
+        private void FinishWarmup()
+        {
+            if (warmupSamples != 3) return;
+            warmupSamples++;
+            if (keepPages) return;
+            try { K32EmptyWorkingSet(GetCurrentProcess()); }
+            catch (EntryPointNotFoundException) { }
+        }
         private DisplaySwitch display;
 
         private SamplingHost(string[] args, int minimumInterval)
@@ -111,6 +129,27 @@ namespace QDeck.Sampling
             }
         }
 
+        private static string TouchpadState()
+        {
+            const string path = @"SOFTWARE\Microsoft\Windows\CurrentVersion\PrecisionTouchPad\Status";
+            foreach (var root in new[] { Registry.CurrentUser, Registry.LocalMachine })
+            {
+                try
+                {
+                    using (var key = root.OpenSubKey(path, false))
+                    {
+                        if (key == null) continue;
+                        object value = key.GetValue("Enabled", null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                        if (value is int) return (int)value == 0 ? "off" : "on";
+                    }
+                }
+                catch (UnauthorizedAccessException) { }
+                catch (System.Security.SecurityException) { }
+                catch (System.IO.IOException) { }
+            }
+            return "unknown";
+        }
+
         private string Execute(string[] args)
         {
             switch (args[0])
@@ -128,11 +167,20 @@ namespace QDeck.Sampling
                 case "schedule":
                     loop.Schedule(Math.Max(minimum, int.Parse(args[1])));
                     return "";
+                case "keyboards":
+                    return simulated ? "1 1 yes" : Keyboards.Summary(Keyboards.Scan());
+                case "touchpad":
+                    return simulated ? "off" : TouchpadState();
                 case "simulate":
                     return Thermal(simulator.Read());
                 case "decode":
                     return Thermal(Sample.Decode(Buffer(args[1]), Buffer(args[2])));
                 case "metrics":
+                    if (warmupSamples < 3)
+                    {
+                        warmupSamples++;
+                        keepPages = Array.IndexOf(args, "keep-pages") >= 0;
+                    }
                     bool skip = simulated || args[1] != "zone";
                     var sample = loop.Collect(skip, Array.IndexOf(args, "history") >= 0,
                                              Array.IndexOf(args, "no-gpu") >= 0);
@@ -140,8 +188,7 @@ namespace QDeck.Sampling
                         sample.Bridge = chipset.Read();
                     return Metrics(sample);
                 case "gpu":
-                    if (gpu == null)
-                        gpu = new GpuMetrics();
+                    var gpu = loop.Gpu;
                     if (!gpu.Available)
                         return "-";
                     if (args[1] == "temperature")
@@ -195,8 +242,6 @@ namespace QDeck.Sampling
                 tray.Dispose();
             loop.Dispose();
             CloseHardware();
-            if (gpu != null)
-                gpu.Dispose();
         }
 
         private static int Main(string[] args)
@@ -212,7 +257,12 @@ namespace QDeck.Sampling
                 string line;
                 while ((line = Console.ReadLine()) != null)
                 {
-                    try { Console.WriteLine("ok " + host.Execute(line.Split(' '))); }
+                    try
+                    {
+                        var command = line.Split(' ');
+                        Console.WriteLine("ok " + host.Execute(command));
+                        if (command[0] == "schedule") host.FinishWarmup();
+                    }
                     catch (Exception error) { Console.WriteLine("error " + error.GetType().Name); }
                 }
             }

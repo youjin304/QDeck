@@ -949,6 +949,31 @@ def _page_bytes() -> int:
         return 4096
 
 
+class _PageFileInfo(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+                ("total", ctypes.c_size_t), ("used", ctypes.c_size_t), ("peak", ctypes.c_size_t)]
+
+
+def _pagefile_bytes(page_size):
+    callback = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_PageFileInfo), ctypes.c_void_p)
+    total = used = 0
+
+    @callback
+    def collect(context, info, filename):
+        nonlocal total, used
+        total += info.contents.total
+        used += info.contents.used
+        return 1
+
+    try:
+        enum = ctypes.windll.psapi.EnumPageFilesW
+        if enum(collect, None):
+            return total * page_size, used * page_size
+    except (AttributeError, OSError):
+        pass
+    return None, None
+
+
 def pagefile_status():
     """读取分页文件和系统提交量。"""
     try:
@@ -974,22 +999,12 @@ def pagefile_status():
         commit_limit = b(pi.CommitLimit)
         phys_used = max(0, phys_total - phys_avail)
 
-        # ★ 页面文件的大小**不能**从某个字段直接读 ★
-        # 这个结构体里那个 PageSize 是"一页多少字节"（本机 4096），
-        # 不是"页面文件多大" —— 我第一版就栽在这儿：
-        # 把 PageSize 当页数再乘一次页大小，算出 16777216 字节（16 MB）
-        # 这种荒唐数（= 4096 × 4096）。数字小得离谱就是它错了。
-        #
-        # 正确做法是**推算**，这也正是任务管理器那几行的来源：
-        #     页面文件大小 = 提交上限 − 物理总量
-        #     页面文件已用 = 已提交   − 物理已用
-        pf_total = max(0, commit_limit - phys_total)
-        pf_used = max(0, commit_total - phys_used)
+        pf_total, pf_used = _pagefile_bytes(ps)
 
         return {
             "pagefile_total": pf_total,
             "pagefile_used": pf_used,
-            "pagefile_pct": ((pf_used / pf_total * 100.0) if pf_total else 0.0),
+            "pagefile_pct": ((pf_used / pf_total * 100.0) if pf_total else None),
             "commit_total": commit_total,
             "commit_limit": commit_limit,
             "commit_peak": b(pi.CommitPeak),

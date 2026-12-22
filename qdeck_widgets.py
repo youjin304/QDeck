@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton,
     QStyle, QStyleOptionComboBox, QVBoxLayout, QWidget,
@@ -30,14 +30,24 @@ def colors(mode):
     return DESKTOP["themes"][mode].copy()
 
 
-def stylesheet(c, family="", scale=1):
+def style_card(layout, density):
+    inset = (11, 16, 20)[density]
+    layout.setContentsMargins(inset, inset, inset, inset)
+    layout.setSpacing((6, 8, 10)[density])
+
+
+def stylesheet(c, family="", scale=1, style=None):
+    style = style or {}
+    c = {"popup_bg": c["card"], "popup_line": c["line"], **c}
+    corners = style.get("corners", 1)
+    emphasis = style.get("type", 1) - 1
     name = (family or UI_FONT).replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
     font = f'font-family: "{name}"; font-size: {9 * scale:g}pt;'
-    return """
-    QWidget {{ background: {bg}; color: {text}; {font} }}
-    QLabel {{ background: transparent; }}
+    # The application palette and font already supply the defaults.
+    base = "QWidget { " + font + " }" if family or scale != 1 else ""
+    return base + """
     QFrame[card="true"], QFrame[card="true"] QWidget[panel="true"] {{
-        background: {card}; border: 0; border-radius: 12px;
+        background: {card}; border: 0; border-radius: {card_radius}px;
     }}
     QFrame[surface="rail"] {{ background: {soft}; }}
     QFrame[surface="toolbar"] {{ background: {card}; border-radius: 12px; }}
@@ -51,12 +61,12 @@ def stylesheet(c, family="", scale=1):
     }}
     QPlainTextEdit {{ font-family: "{numeric_font}"; }}
     QPushButton, QToolButton, QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QKeySequenceEdit {{
-        background: {soft}; border: 1px solid transparent; border-radius: 8px;
+        background: {soft}; border: 1px solid transparent; border-radius: {button_radius}px;
         padding: 6px 12px; min-height: 20px;
     }}
     QPushButton:hover, QToolButton:hover, QComboBox:hover {{ background: {line}; }}
     QPushButton:pressed, QToolButton:pressed {{ background: {line}; }}
-    QPushButton:checked, QToolButton:checked {{ background: {line}; color: {accent}; }}
+    QPushButton:checked, QToolButton:checked {{ background: {selection}; color: {accent}; }}
     QFrame[surface="dock"] {{ background: {card}; border: 1px solid {line}; border-radius: 23px; }}
     QWidget[dockTile="true"] {{ background: transparent; font-weight: 600; }}
     QPushButton[groupHeader="true"] {{ background: transparent; color: {muted}; text-align: left;
@@ -118,10 +128,22 @@ def stylesheet(c, family="", scale=1):
     QTreeWidget[thermalReplay="true"]::item {{ padding: 4px 12px; }}
     QMenu {{ background: {card}; border: 1px solid {line}; padding: 4px; }}
     QMenu::item {{ padding: 6px 18px; }}
-    QMenu::item:selected {{ background: {soft}; }}
+    QToolTip {{ background: {card}; color: {text}; border: 1px solid {line}; padding: 7px; }}
+    QScrollBar::handle:vertical:hover {{ background: {muted}; }}
+    QMenu::item:selected {{ background: {selection}; color: {accent}; border-radius: 5px; }}
+    QPushButton[primary="true"]:hover:!pressed {{ background: {text}; color: {on_accent}; }}
+    QLabel[resource="ram"] {{ color: {ram}; }}
+    QProgressBar[resource="ram"] {{ background: {ram_track}; }}
+    QProgressBar[resource="ram"]::chunk {{ background: {ram}; }}
+    QLabel[resource="pagefile"] {{ color: {pagefile}; }}
+    QProgressBar[resource="pagefile"] {{ background: {pagefile_track}; }}
+    QProgressBar[resource="pagefile"]::chunk {{ background: {pagefile}; }}
+    QLabel[resource="gpu"] {{ color: {gpu}; }}
+    QProgressBar[resource="gpu"] {{ background: {gpu_track}; }}
+    QProgressBar[resource="gpu"]::chunk {{ background: {gpu}; }}
     QScrollArea {{ border: 0; }}
     QFrame[dialogSurface="true"], QFrame[toastSurface="true"] {{
-        background: {card}; border: 1px solid {line}; border-radius: 18px;
+        background: {popup_bg}; border: 1px solid {popup_line}; border-radius: {popup_radius}px;
     }}
     QDialog[translucent="true"], QFrame[translucent="true"] {{ background: transparent; }}
     QScrollBar:vertical {{ background: transparent; width: 8px; }}
@@ -133,8 +155,128 @@ def stylesheet(c, family="", scale=1):
     QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}
     QSlider::handle:horizontal {{ background: {card}; border: 2px solid {accent};
         border-radius: 7px; width: 10px; margin: -5px 0; }}
-    """.format(**c, font=font, numeric_font=NUMERIC_FONT, title_size=round(28 * scale), section_size=round(16 * scale),
-               metric_size=round(29 * scale))
+    """.format(**c, numeric_font=NUMERIC_FONT, popup_radius=(6, 18, 26)[style.get("popup", 1)],
+               card_radius=(4, 12, 18)[corners], button_radius=(4, 8, 14)[corners],
+               title_size=round((22 + 2*emphasis) * scale), section_size=round((16 + emphasis) * scale),
+               metric_size=round(34 * scale))
+
+
+def draw_readout(painter, bounds, point, lines, colors, ink):
+    """Keep the live value inside the plot, opposite the pointer."""
+    painter.save()
+    metrics = painter.fontMetrics()
+    gap = metrics.height() + 2
+    width = min(bounds.width() - 2, max(metrics.horizontalAdvance(s) for s in lines) + 20)
+    height = gap * len(lines) + 10
+    x = point.x() + 12 if point.x()+width+12 <= bounds.right() else point.x()-width-12
+    x = max(bounds.left(), min(x, bounds.right()-width))
+    y = max(bounds.top(), min(point.y()-height/2, bounds.bottom()-height))
+    painter.setPen(QPen(ink, 1, Qt.PenStyle.DashLine))
+    painter.drawLine(QPointF(point.x(), bounds.top()), QPointF(point.x(), bounds.bottom()))
+    painter.setBrush(ink)
+    painter.setPen(QPen(QColor(colors["card"]), 2))
+    painter.drawEllipse(point, 5, 5)
+    painter.setBrush(QColor(colors["text"]))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawRoundedRect(QRectF(x, y, width, height), 8, 8)
+    painter.setPen(QColor(colors["card"]))
+    for i, line in enumerate(lines):
+        painter.drawText(QRectF(x+5, y+5+i*gap, width-10, gap), Qt.AlignmentFlag.AlignCenter, line)
+    painter.restore()
+
+
+class TemperatureTrend(QWidget):
+    """Recent samples only. Missing readings break the line."""
+    def __init__(self, chip, palette, temperature):
+        super().__init__()
+        self.chip = chip.lower()
+        self.colors = palette
+        self.temperature = temperature
+        self.values = []
+        self.setMinimumSize(140, 80)
+        self.setAccessibleName(chip + " 温度趋势")
+        self.setMouseTracking(True)
+        self.samples = []
+        self.hover = None
+
+    def set_samples(self, samples):
+        if self.samples != samples:
+            self.samples = samples
+            self.values = [row[1 if self.chip == "cpu" else 2] for row in samples]
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        self.hover = event.position().x()
+        self.update()
+
+    def leaveEvent(self, event):
+        self.hover = None
+        self.update()
+        super().leaveEvent(event)
+
+    def readout(self, index):
+        sample = self.samples[index]
+        rpm = sample[5 if self.chip == "cpu" else 6]
+        speed = "—" if rpm is None else f"{rpm:,.0f} RPM"
+        return (sample[0].strftime("%H:%M:%S") + "  " + self.temperature(self.values[index]),
+                "风扇  " + speed)
+
+    def paintEvent(self, event):
+        valid = [v for v in self.values if v is not None]
+        lo, hi = (min(valid), max(valid)) if valid else (0, 0)
+        middle = (lo + hi) / 2
+        span = max(20, hi - lo)
+        colors = self.colors()
+        ink = QColor(colors[self.chip])
+        top = self.fontMetrics().height() + 8
+        height = self.height() - top - 8
+        step = (self.width()-12) / max(1, len(self.values)-1)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QColor(colors["muted"]))
+            bounds = self.rect().adjusted(0, 0, 0, top-6-self.height())
+            caption = f"温度趋势 · {len(self.values)} 次" if valid else "等待温度采样"
+            painter.drawText(bounds, Qt.AlignmentFlag.AlignLeft, caption)
+            if valid:
+                painter.drawText(bounds, Qt.AlignmentFlag.AlignRight,
+                                 f"{self.temperature(lo)} – {self.temperature(hi)}")
+            painter.setPen(QPen(QColor(colors["line"]), 1, Qt.PenStyle.DotLine))
+            for pos in (.15, .5, .85):
+                y = top + round(height*pos)
+                painter.drawLine(6, y, self.width()-5, y)
+            gradient = QLinearGradient(0, top, 0, self.height())
+            shade = QColor(ink)
+            shade.setAlpha(48)
+            gradient.setColorAt(0, shade)
+            shade.setAlpha(0)
+            gradient.setColorAt(1, shade)
+            painter.setPen(QPen(ink, 2))
+            path = None
+            for i, value in enumerate(self.values):
+                if value is not None:
+                    point = QPointF(self.width()-5-step*(len(self.values)-1-i),
+                                    top + height*(.5-(value-middle)/span))
+                    if path is None:
+                        path = QPainterPath(point)
+                        start = point.x()
+                    else:
+                        path.lineTo(point)
+                if path is not None and (value is None or i == len(self.values)-1):
+                    painter.drawPath(path)
+                    path.lineTo(point.x(), self.height())
+                    path.lineTo(start, self.height())
+                    painter.fillPath(path, gradient)
+                    path = None
+            if self.values and self.values[-1] is not None:
+                painter.setBrush(ink)
+                painter.drawEllipse(point, 2.5, 2.5)
+            if self.hover is not None and self.values:
+                i = max(0, min(len(self.values)-1, round((self.hover-7)/step)))
+                x = self.width()-5-step*(len(self.values)-1-i)
+                value = self.values[i]
+                y = top + height/2 if value is None else top + height*(.5-(value-middle)/span)
+                draw_readout(painter, QRectF(0, top, self.width(), self.height()-top),
+                             QPointF(x, y), self.readout(i), colors, ink)
 
 
 class ActionButton(QPushButton):
@@ -220,8 +362,8 @@ def card(title=""):
     frame = QFrame()
     frame.setProperty("card", True)
     layout = QVBoxLayout(frame)
-    layout.setContentsMargins(SECTION_GAP, SECTION_GAP, SECTION_GAP, SECTION_GAP)
-    layout.setSpacing(GAP)
+    density = QApplication.instance().property("cardDensity")
+    style_card(layout, 1 if density is None else density)
     if title:
         layout.addWidget(label(title, "section"))
     return frame, layout
@@ -465,7 +607,14 @@ def draw_glyph(painter, name, ink):
         painter.drawRoundedRect(QRectF(2.5, 6, 19, 12), 2.5, 2.5)
 
 
+def custom_icon(name):
+    return getattr(QApplication.instance(), "theme_icons", {}).get(name)
+
+
 def glyph_icon(name, ink):
+    custom = custom_icon(name)
+    if custom:
+        return custom
     pixmap = QPixmap(48, 48)
     pixmap.fill(Qt.GlobalColor.transparent)
     with QPainter(pixmap) as painter:
@@ -505,7 +654,12 @@ class PeripheralControl(ActionButton):
             painter.setOpacity(1 if self.isEnabled() else 0.58)
             painter.translate(self.width() / 2 - 22, self.height() / 2 - 19)
             painter.scale(1.55, 1.55)
-            draw_glyph(painter, self.name, ink)
+            custom = custom_icon(self.name)
+            if custom:
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawPixmap(QRectF(1, 1, 22, 22), custom.pixmap(48, 48), QRectF(0, 0, 48, 48))
+            else:
+                draw_glyph(painter, self.name, ink)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(accent if active else palette.mid().color())
             painter.drawEllipse(QRectF(17, 13, 12, 12))
@@ -1021,6 +1175,8 @@ class CurvePlot(Plot):
     def __init__(self, palette, unit, token):
         super().__init__(palette, unit, percent=True)
         self.token = token
+        self.hover = None
+        self.setMouseTracking(True)
         self.points = []
         self.drag = None
         self.editable = False
@@ -1040,7 +1196,24 @@ class CurvePlot(Plot):
 
     def hideEvent(self, event):
         self.markers.stop()
+        self.hover = None
         super().hideEvent(event)
+
+    def leaveEvent(self, event):
+        self.hover = None
+        self.update()
+        super().leaveEvent(event)
+
+    def hover_value(self, rect):
+        if self.drag is not None:
+            return self.points[self.drag]
+        if self.hover is None or not rect.adjusted(-5, -5, 5, 5).contains(self.hover):
+            return None
+        closest = min(self.points, key=lambda pt: (self.point_at(*pt, rect)-self.hover).manhattanLength())
+        if (self.point_at(*closest, rect)-self.hover).manhattanLength() <= 12:
+            return closest
+        temp = max(20, min(110, round(20+90*(self.hover.x()-rect.left())/rect.width(), 1)))
+        return temp, qdeck_config.curve_speed(self.points, temp)
 
     def load(self, points, editable):
         previous = self.points
@@ -1108,6 +1281,12 @@ class CurvePlot(Plot):
             radius += 2.5 * math.sin(math.pi * self.markers.currentValue())
         for point in self.points:
             p.drawEllipse(self.point_at(*point, r), radius, radius)
+        hovered = self.hover_value(r)
+        if hovered is not None:
+            temp, pct = hovered
+            value = qdeck_windows.fmt_temp(temp, self.unit(), digits=1, with_unit=True)
+            draw_readout(p, r, self.point_at(temp, pct, r),
+                         (f"{self.token.upper()}  {value}", f"目标转速  {pct:.1f}%"), c, color)
 
     def mousePressEvent(self, event):
         if not self.editable or not self.bounds().contains(event.position()):
@@ -1135,7 +1314,9 @@ class CurvePlot(Plot):
         self.update()
 
     def mouseMoveEvent(self, event):
+        self.hover = event.position()
         if self.drag is None:
+            self.update()
             return
         r = self.bounds()
         i = self.drag
@@ -1150,3 +1331,4 @@ class CurvePlot(Plot):
         if self.drag is not None:
             self.drag = None
             self.edited.emit(self.points)
+            self.update()

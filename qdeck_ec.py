@@ -708,7 +708,8 @@ class ControlWorker:
             # Optional NVML telemetry is independent of temperature and fan protection.
             light_gpu = self.cfg.get("mem", "light_gpu", default=False)
             self._current["light_gpu"] = light_gpu
-            host.metrics(frame, history_only=self.history_only, skip_gpu_metrics=light_gpu)
+            host.metrics(frame, history_only=self.history_only, skip_gpu_metrics=light_gpu,
+                         keep_pages=self.cfg.get("mem", "keep_sampler_pages", default=False))
             if not self.running:
                 break
             interval = max(minimum, self._publish(frame))
@@ -856,6 +857,13 @@ class History:
             self.samples.clear()
             self.extra.clear()
             self.version += 1
+
+    def recent(self, count):
+        from itertools import islice
+        with self.lock:
+            rows = list(islice(reversed(self.samples), count))
+        rows.reverse()
+        return rows
 
     def snapshot(self, *, previous_version=None):
         with self.lock:

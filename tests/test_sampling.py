@@ -17,6 +17,16 @@ class SamplingTests(unittest.TestCase):
     def tearDown(self):
         close_sampler()
 
+    def test_pagefile_is_not_inferred_from_commit(self):
+        import qdeck_hardware as hw
+        with patch.object(hw, "_pagefile_bytes", return_value=(8 * 1024**3, 0)):
+            info = hw.pagefile_status()
+            self.assertEqual(info["pagefile_used"], 0)
+            self.assertEqual(info["pagefile_pct"], 0)
+            self.assertEqual(info["phys_used"], info["phys_total"] - info["phys_avail"])
+        with patch.object(hw, "_pagefile_bytes", return_value=(None, None)):
+            self.assertIsNone(hw.pagefile_status()["pagefile_pct"])
+
     def test_chipset_smoke(self):
         import subprocess
         from native.build import _compile

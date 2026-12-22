@@ -9,6 +9,52 @@ from qdeck_520 import Window
 
 
 class PerformanceModeTests(unittest.TestCase):
+    def make_auto_window(self):
+        return SimpleNamespace(
+            options=SimpleNamespace(sim=False, benchmark=False),
+            cfg=SimpleNamespace(data={"perf_mode": {"auto_ac": True}}),
+            performance_pending=False, graphics_pending=False, next_perf=0,
+            power_source=1, previous_scheme="", previous_perf=None, restore_attempts=0,
+            isVisible=Mock(return_value=False), current_performance=Mock(return_value="Game"),
+            show_performance=Mock(), apply_performance=Mock())
+
+    @patch("qdeck_520.qdeck_data.Log.write")
+    @patch("qdeck_520.qdeck_power.ac_line_status")
+    def test_ac_restore_waits_for_graphics_and_windows_readback(self, ac, log):
+        w = self.make_auto_window()
+        ac.return_value = 0
+        Window.update_performance(w)
+        w.apply_performance.assert_called_once_with("PowerSaving", manual=False)
+        w.current_performance.return_value = "PowerSaving"
+        ac.return_value = None
+        Window.update_performance(w)
+        ac.return_value = 1
+        w.graphics_pending = True
+        Window.update_performance(w)
+        self.assertEqual(w.apply_performance.call_count, 1)
+        w.graphics_pending = False
+        for _ in range(2):
+            Window.update_performance(w)
+            w.apply_performance.assert_called_with("Game", manual=False)
+            self.assertEqual(w.previous_scheme, "Game")
+        w.current_performance.return_value = "Game"
+        Window.update_performance(w)
+        self.assertEqual(w.previous_scheme, "")
+        self.assertEqual(w.apply_performance.call_count, 3)
+
+    @patch("qdeck_520.qdeck_data.Log.write")
+    @patch("qdeck_520.qdeck_power.ac_line_status", return_value=1)
+    def test_ac_restore_stops_after_three_attempts_or_plan_change(self, ac, log):
+        for scheme, attempts in [("PowerSaving", 3), ("HighPerformance", 0)]:
+            w = self.make_auto_window()
+            w.previous_scheme = "Game"
+            w.power_source = 0
+            w.current_performance.return_value = scheme
+            for _ in range(6):
+                Window.update_performance(w)
+            self.assertEqual(w.apply_performance.call_count, attempts)
+            self.assertEqual(w.previous_scheme, "")
+
     def test_ac_restore_mode_matches_oem_and_is_read_back(self):
         registry = MagicMock(REG_DWORD=4)
         handle = registry.OpenKey.return_value.__enter__.return_value

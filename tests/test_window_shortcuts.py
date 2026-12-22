@@ -115,7 +115,7 @@ class WindowShortcutTests(unittest.TestCase):
         window.cfg.get.return_value = {"minimize_tray": "Ctrl+Alt+M"}
         self.assertEqual(Window.hotkey_values(window), {"minimize_tray": "Ctrl+Alt+M"})
 
-    def test_legacy_small_window_geometry_remains_resizable(self):
+    def test_legacy_small_window_geometry_uses_fixed_size(self):
         window = Window.__new__(Window)
         QWidget.__init__(window)
         window.options = SimpleNamespace(sim=False, benchmark=False)
@@ -124,7 +124,7 @@ class WindowShortcutTests(unittest.TestCase):
         saved = {"geometry": "940x580+16+40", "zoomed": False}
         window.cfg.get.side_effect = lambda _section, key, default=None: saved.get(key, default)
         window.restore_window_layout()
-        self.assertGreater(window.maximumWidth(), window.minimumWidth())
-        self.assertGreater(window.maximumHeight(), window.minimumHeight())
+        self.assertEqual(window.maximumWidth(), window.minimumWidth())
+        self.assertEqual(window.maximumHeight(), window.minimumHeight())
         self.assertLessEqual(window.width(), window.screen().availableGeometry().width())
         window.deleteLater()
