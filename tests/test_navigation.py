@@ -84,6 +84,37 @@ class NavigationTests(unittest.TestCase):
         dock.reset_zoom()
         self.assertFalse(any(t.zoom for t in tiles))
 
+    def test_rail_uses_row_distance_and_resets_when_moved(self):
+        dock = Dock(lambda: colors("light"), rail=True)
+        self.addCleanup(dock.close)
+        tiles = [dock.add_tile(entry) for entry in DESKTOP["pages"]]
+        dock.resize(152, 262)
+        dock.show()
+        self.app.processEvents()
+        before = [tile.geometry() for tile in tiles]
+        for x in (12, 135):
+            dock.track(QPointF(x, before[2].center().y()))
+            dock.approach.setCurrentTime(dock.approach.duration())
+            self.assertEqual(tiles[2].zoom, 1)
+            self.assertLess(tiles[1].shift, 0)
+            self.assertGreater(tiles[3].shift, 0)
+            self.assertEqual(tiles[0].zoom, 0)
+        self.assertEqual(before, [tile.geometry() for tile in tiles])
+        dock.select(tiles[2])
+        dock.set_rail(False)
+        dock.adjustSize()
+        self.app.processEvents()
+        self.assertFalse(any(tile.zoom for tile in tiles))
+        self.assertIs(dock.selected, tiles[2])
+        self.assertGreater(tiles[1].x(), tiles[0].x())
+        dock.set_rail(True)
+        dock.adjustSize()
+        self.app.processEvents()
+        self.assertGreater(tiles[1].y(), tiles[0].y())
+        dock.zoom_enabled = False
+        dock.track(QPointF(20, 20))
+        self.assertIsNone(dock.pointer)
+
     def test_toolbar_motion_and_opt_out(self):
         for kind, first, second in (("window", "全屏", "小窗"), ("theme", "深色", "浅色")):
             action = ToolbarAction(kind, lambda: None)

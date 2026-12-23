@@ -490,6 +490,7 @@ class Window(QWidget):
         QShortcut(QKeySequence("Escape"), self, self.leave_fullscreen).setAutoRepeat(False)
         outside.addWidget(toolbar)
         outside.addLayout(work,1)
+        self.rail_layout = rail
         rail.addWidget(self.navigation)
         rail.addWidget(qdeck_art.Art("rail",142,True),1)
         rail.addStretch(1)
@@ -507,8 +508,14 @@ class Window(QWidget):
         self.timestamp = StatusLabel()
         self.timestamp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         status_row.addWidget(self.status, 1)
+        self.bottom_dock = QFrame()
+        self.bottom_dock.setProperty("surface", "dock")
+        self.bottom_layout = QHBoxLayout(self.bottom_dock)
+        self.bottom_layout.setContentsMargins(6, 5, 6, 5)
+        status_row.addWidget(self.bottom_dock)
         status_row.addWidget(self.timestamp, 1)
         root.addLayout(status_row)
+        self.set_nav_position(self.cfg.get("ui", "nav_position", default="left"), persist=False)
         self.update_theme_button()
         self.update_window_button()
         if not self.options.tray:
@@ -521,6 +528,24 @@ class Window(QWidget):
             painter.fillRect(event.rect(),QColor(self.theme_colors["bg"]))
             if self.wall is not None:
                 painter.drawTiledPixmap(self.rect(),self.wall)
+
+    def set_nav_position(self, position, *, persist=True):
+        left = position != "bottom"
+        if self.navigation.rail != left:
+            self.navigation.hide()
+            self.navigation.set_rail(left)
+            if left:
+                self.rail_layout.insertWidget(0, self.navigation)
+            else:
+                self.bottom_layout.addWidget(self.navigation)
+            self.navigation.show()
+        self.rail.setVisible(left)
+        self.collapse.setVisible(left)
+        self.bottom_dock.setVisible(not left)
+        for tab in self.nav.buttons():
+            tab.setToolTip(tab.accessibleDescription() or (tab.text() if left and self.rail.width() < 76 else ""))
+        if persist:
+            self.cfg.set("left" if left else "bottom", "ui", "nav_position")
 
     def fold_rail(self):
         self.rail_collapsed = self.rail.width() > 76
@@ -2095,6 +2120,12 @@ class Window(QWidget):
         motion.setChecked(motion_enabled())
         motion.toggled.connect(self.set_motion)
         setting_row(box, "界面动效", motion)
+        position = QWidget()
+        position_row = QHBoxLayout(position)
+        position_row.setContentsMargins(0, 0, 0, 0)
+        self.nav_position_group = segmented(position_row, (("left", "竖版 · 左侧"), ("bottom", "横版 · 底部")),
+                                            "left" if self.navigation.rail else "bottom", self.set_nav_position)
+        setting_row(box, "导航布局", position)
         zoom = Switch()
         zoom.setAccessibleName("悬浮导航放大")
         zoom.setChecked(self.navigation.zoom_enabled)

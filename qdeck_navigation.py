@@ -4,7 +4,7 @@ from math import cos, hypot, pi, sin
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractButton, QLabel, QLineEdit, QListWidget,
+    QAbstractButton, QBoxLayout, QLabel, QLineEdit, QListWidget,
     QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
 )
 
@@ -128,6 +128,8 @@ class Tile(QAbstractButton):
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.click()
             return
+        if self.dock.rail:
+            key = {Qt.Key.Key_Up: Qt.Key.Key_Left, Qt.Key.Key_Down: Qt.Key.Key_Right}.get(key, key)
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Home, Qt.Key.Key_End):
             tiles = self.dock.tiles
             index = tiles.index(self) + (1 if key == Qt.Key.Key_Right else -1)
@@ -157,12 +159,17 @@ class Tile(QAbstractButton):
                     wave=(1-cos(self.dock.phase*pi/32))/2
                     if self.dock.effect==1:p.setOpacity(1-.38*wave)
                     else:p.translate(0,-2*wave)
-                size=19+int(self.zoom*3)
-                self.icon().paint(p,14,(self.height()-size)//2,size,size)
+                size = 19 + (DOCK["peak"] - 19) * self.zoom
+                if self.isDown() and motion_enabled():
+                    size -= 2
+                mid = 24 + 3 * self.zoom if self.width() > 76 else self.width() / 2
+                icon = self.icon().pixmap(64, 64)
+                rect = QRectF(mid - size / 2, (self.height() - size) / 2 + self.shift, size, size)
+                p.drawPixmap(rect, icon, QRectF(icon.rect()))
                 p.restore()
                 p.setPen(QColor(colors["accent" if active else "text"]))
                 if self.width()>76:
-                    p.drawText(self.rect().adjusted(46,0,0,0),Qt.AlignmentFlag.AlignVCenter,self.text())
+                    p.drawText(self.rect().adjusted(46 + round(5 * self.zoom),0,0,0),Qt.AlignmentFlag.AlignVCenter,self.text())
                 if self.badge:
                     p.setPen(QColor(colors["warning"]))
                     p.drawText(self.rect().adjusted(0,0,-5,0),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,self.badge)
@@ -233,6 +240,17 @@ class Dock(Navigation):
         self.approach.setDuration(DOCK["durationMs"])
         self.approach.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.approach.valueChanged.connect(self.apply_zoom)
+
+    def set_rail(self, enabled):
+        self.reset_zoom()
+        self.rail = enabled
+        direction = QBoxLayout.Direction
+        self.buttons.setDirection(direction.TopToBottom if enabled else direction.LeftToRight)
+        for tile in self.tiles:
+            tile.updateGeometry()
+            tile.update()
+        self.buttons.invalidate()
+        self.updateGeometry()
 
     def add_tile(self, entry):
         tile = Tile(self, entry)
@@ -313,9 +331,12 @@ class Dock(Navigation):
             zoom = shift = 0
             if self.pointer is not None and strength:
                 delta = QPointF(tile.geometry().center()) - self.pointer
-                t = min(1.0, hypot(delta.x(), delta.y()) / (tile.width() * DOCK["radius"]))
+                distance = abs(delta.y()) if self.rail else hypot(delta.x(), delta.y())
+                extent = tile.height() if self.rail else tile.width()
+                t = min(1.0, distance / (max(1, extent) * DOCK["radius"]))
                 zoom = strength * (1 + cos(pi * t)) / 2
-                shift = DOCK["push"] * zoom * max(-1, min(1, delta.x() / 28))
+                axis = delta.y() if self.rail else delta.x()
+                shift = DOCK["push"] * zoom * max(-1, min(1, axis / 28))
             if (tile.zoom, tile.shift) != (zoom, shift):
                 tile.zoom, tile.shift = zoom, shift
                 tile.update()
