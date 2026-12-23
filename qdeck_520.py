@@ -66,6 +66,7 @@ import qdeck_windows
 import qdeck_tray
 from qdeck_camera import built_in_camera, set_camera_enabled
 from qdeck_dialogs import MessageDialog, PanelDialog, dialog_file, dialog_text
+import qdeck_i18n as lang
 from qdeck_desktop import DESKTOP
 from qdeck_navigation import CommandPanel, Dock, Section, StatusLabel, ToolbarAction
 from qdeck_power import EnergySaverNotifications
@@ -125,6 +126,7 @@ def segmented(layout, values, current, changed):
     for key, caption in values:
         widget = button(caption, lambda checked=False, key=key: changed(key))
         widget.setProperty("segment", True)
+        widget.setProperty("modeKey", key)
         widget.setCheckable(True)
         group.addButton(widget)
         navigation.buttons.addWidget(widget, 1)
@@ -204,6 +206,7 @@ class Window(QWidget):
     def __init__(self, cfg, options, startup=None):
         super().__init__()
         self.cfg, self.options = cfg, options
+        lang.load(cfg.get("ui", "language", default="system"))
         self.update_installer = None
         self.ec = self.worker = None
         self.monitor_starting = True
@@ -266,6 +269,7 @@ class Window(QWidget):
         self.place_compact_window(self.geometry(), self.screen().availableGeometry())
         self.set_theme(self.cfg.get("ui", "color_mode", default="system"), persist=False)
         self.build()
+        lang.translate_tree(self)
         self.energy_saver_changed.connect(self.set_energy_saver, Qt.ConnectionType.QueuedConnection)
         self.energy_notifications = EnergySaverNotifications(self.energy_saver_changed.emit)
         if not options.sim and not options.benchmark:
@@ -398,7 +402,7 @@ class Window(QWidget):
     def monitor_ready(self, result):
         self.monitor_starting = False
         if result is None:
-            self.status.setText("监控启动失败，见运行日志")
+            lang.put(self.status, "监控启动失败，见运行日志")
         else:
             self.ec, self.worker = result
             self.worker.history_only = not self.isVisible()
@@ -504,7 +508,7 @@ class Window(QWidget):
         root.addWidget(self.stack, 1)
         status_row = QHBoxLayout()
         self.status = StatusLabel()
-        self.status.setText("正在启动监控…")
+        lang.put(self.status, "正在启动监控…")
         self.timestamp = StatusLabel()
         self.timestamp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         status_row.addWidget(self.status, 1)
@@ -598,6 +602,7 @@ class Window(QWidget):
         if index not in self.pages:
             self.pages[index] = self.builders[index]()
             self.stack.addWidget(self.pages[index])
+            lang.translate_tree(self.pages[index])
         self.stack.setCurrentWidget(self.pages[index])
         if getattr(self, "active_page", None) == HISTORY:
             self.release_history_plot_data()
@@ -605,7 +610,7 @@ class Window(QWidget):
         tab.setChecked(True)
         self.navigation.select(tab)
         self.active_page = index
-        self.brand.setText("温控概览" if index == OVERVIEW else "QDeck")
+        lang.put(self.brand, "温控概览" if index == OVERVIEW else "QDeck")
         if index == OVERVIEW:
             self.next_battery = 0
         self.last_chart = None
@@ -868,14 +873,14 @@ class Window(QWidget):
                   "gpu": "显卡专用内存，不含共享系统内存。"}[kind]
         if used is None or total is None or total <= 0:
             status = "未启用页面文件" if kind == "pagefile" and total == 0 else "暂无数据"
-            reading.setText("—")
-            capacity.setText(status)
+            lang.put(reading, "—")
+            lang.put(capacity, status)
             meter.setValue(0)
         else:
             fmt = qdeck_hardware.fmt_bytes
             ratio = min(1, max(0, used / total))
-            reading.setText(f"{ratio:.0%}")
-            capacity.setText(f"{fmt(used)} / {fmt(total)}")
+            lang.put(reading, f"{ratio:.0%}")
+            lang.put(capacity, f"{fmt(used)} / {fmt(total)}")
             meter.setValue(round(1000 * ratio))
             status = f"已用 {fmt(used)}（{ratio:.1%}）\n剩余 {fmt(max(0, total-used))}  ·  总量 {fmt(total)}"
         tip = f"{title.text()}\n{status}\n{detail}"
@@ -980,7 +985,7 @@ class Window(QWidget):
         for chip, plot in self.curves.items():
             plot.load(self.cfg.mode_curve(mode, chip), mode == "自定义模式")
         for btn in self.mode_group.buttons():
-            btn.setChecked(btn.text() == mode)
+            btn.setChecked(btn.property("modeKey") == mode)
         if self.editor_open and mode != "自定义模式":
             self.set_editor_open(False)
         self.update_editor_arrow()
@@ -1134,6 +1139,7 @@ class Window(QWidget):
         profiles = self.cfg.get("profiles")
         for index, profile in enumerate(profiles):
             action = menu.addAction(profile["name"].replace("&", "&&"))
+            action._literal = True
             action.setCheckable(True)
             action.setChecked(all(profile[chip] == self.cfg.mode_curve(self.mode(), chip)
                                   for chip in ("cpu", "gpu")))
@@ -1142,6 +1148,7 @@ class Window(QWidget):
             menu.addAction("暂无已保存方案").setEnabled(False)
         menu.addSeparator()
         menu.addAction("管理方案…", self.manage_profiles)
+        lang.refresh(menu)
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(self.profile_button.mapToGlobal(QPoint(0, self.profile_button.height())))
 
@@ -1238,7 +1245,7 @@ class Window(QWidget):
         speeds = [qdeck_config.curve_speed(curve, sample[chip]) for curve, chip in zip(points, ("cpu", "gpu"))]
         def completed(result):
             if result is qdeck_ec.FanApplyResult.APPLIED:
-                self.feedback.setText("曲线已应用")
+                lang.put(self.feedback, "曲线已应用")
                 if not self.isVisible():
                     self.show_toast("风扇曲线已应用。")
             elif result is qdeck_ec.FanApplyResult.FAILED:
@@ -1249,7 +1256,7 @@ class Window(QWidget):
                     qdeck_ec.FanApplyResult.THROTTLED: "仍在风扇写入间隔内，请稍后再试。",
                     qdeck_ec.FanApplyResult.READ_ONLY: "已切到只读监控，由固件调速。",
                 }[result]
-                self.feedback.setText(message)
+                lang.put(self.feedback, message)
                 if not self.isVisible():
                     self.show_toast(message)
 
@@ -1325,7 +1332,7 @@ class Window(QWidget):
                 message = f"已导出 {total} 条样本"
                 if total:
                     message += f" · {pch} 条含南桥温度" if pch else " · 未取得南桥温度，该列留空"
-                self.feedback.setText(message)
+                lang.put(self.feedback, message)
             self.run_io(lambda: self.history.export_csv_counts(path, spreadsheet=True), completed)
 
     def history_range(self, minutes):
@@ -1393,7 +1400,7 @@ class Window(QWidget):
                 return self.temp(high)
             return f"{qdeck_windows.fmt_temp(low, self.unit())}–{self.temp(high)}"
 
-        self.history_text.setText(f"{len(cpu_temp)} 条样本 · CPU {limits(cpu_low, cpu_peak)}"
+        lang.put(self.history_text, f"{len(cpu_temp)} 条样本 · CPU {limits(cpu_low, cpu_peak)}"
                                   f" · GPU {limits(gpu_low, gpu_peak)}")
 
     @staticmethod
@@ -1402,7 +1409,7 @@ class Window(QWidget):
 
     def update_fan_readings(self, latest):
         for chip, key in (("cpu", "fan_rpm1"), ("gpu", "fan_rpm2")):
-            self.fan_readings[chip].setText(self.rpm_text(latest.get(key)))
+            lang.put(self.fan_readings[chip], self.rpm_text(latest.get(key)))
         self.update_system_fan(self.system_fan_reading, latest)
 
     def update_system_fan(self, reading, latest):
@@ -1410,7 +1417,7 @@ class Window(QWidget):
                        and self.device_profile.fan_count == 3)
         reading.setVisible(visible)
         if visible:
-            reading.setText("系统风扇 " + self.rpm_text(latest.get("fan_rpm3")))
+            lang.put(reading, "系统风扇 " + self.rpm_text(latest.get("fan_rpm3")))
 
     def refresh_view(self):
         if not self.isVisible() and getattr(self, "shown_once", False):
@@ -1430,19 +1437,19 @@ class Window(QWidget):
             for name, rpm, clock in (("CPU", "fan_rpm1", "cpu_mhz"),
                                      ("GPU", "fan_rpm2", "gpu_core_mhz")):
                 value, detail, secondary = self.chip_values[name]
-                value.setText(self.temp(latest.get(name.lower())))
+                lang.put(value, self.temp(latest.get(name.lower())))
                 speed = latest.get(rpm)
                 frequency = latest.get(clock)
                 power = latest.get(f"{name.lower()}_power")
-                detail.setText("风扇  " + self.rpm_text(speed))
+                lang.put(detail, "风扇  " + self.rpm_text(speed))
                 telemetry = [f"{frequency:.0f} MHz" if frequency is not None else "",
                              f"{power:.1f} W" if power is not None else ""]
                 if name == "GPU" and latest.get("gpu_disabled"):
-                    secondary.setText("独显已禁用")
+                    lang.put(secondary, "独显已禁用")
                 elif name == "GPU" and latest.get("light_gpu"):
-                    secondary.setText("精简采样")
+                    lang.put(secondary, "精简采样")
                 else:
-                    secondary.setText("  ·  ".join(filter(None, telemetry)))
+                    lang.put(secondary, "  ·  ".join(filter(None, telemetry)))
             self.update_usage(self.video_usage, latest.get("gpu_mem_used"), latest.get("gpu_mem_total"),
                               latest.get("gpu_mem_mhz"))
             self.update_system_fan(self.system_fan, latest)
@@ -1457,10 +1464,9 @@ class Window(QWidget):
             drive = os.environ.get("SystemDrive", "C:")
             try:
                 disk = shutil.disk_usage(drive + os.sep)
-                self.device_values["disk"].setText(
-                    f"{drive}  可用 {qdeck_hardware.fmt_bytes(disk.free)} / {qdeck_hardware.fmt_bytes(disk.total)}")
+                lang.put(self.device_values["disk"], f"{drive}  可用 {qdeck_hardware.fmt_bytes(disk.free)} / {qdeck_hardware.fmt_bytes(disk.total)}")
             except OSError:
-                self.device_values["disk"].setText("—")
+                lang.put(self.device_values["disk"], "—")
             mem = qdeck_hardware.mem_status() or {}
             self.update_usage(self.memory_usage, mem.get("phys_used"), mem.get("phys_total"))
             pagefile = qdeck_hardware.pagefile_status() or {}
@@ -1491,7 +1497,7 @@ class Window(QWidget):
         self._last_battery_display = display
         self.battery_icon.set_battery(battery)
         if battery.get("no_battery"):
-            self.device_values["battery"].setText("无电池")
+            lang.put(self.device_values["battery"], "无电池")
             return
         percent = battery.get("percent")
         parts = [f"{percent}%"] if percent is not None else ["电量未知"]
@@ -1503,7 +1509,7 @@ class Window(QWidget):
             parts.append("电池供电")
         if battery.get("saver_on"):
             parts.append("省电模式")
-        self.device_values["battery"].setText(" · ".join(parts) or "—")
+        lang.put(self.device_values["battery"], " · ".join(parts) or "—")
 
     def update_status(self):
         if self.worker and not self.quitting:
@@ -1526,9 +1532,9 @@ class Window(QWidget):
                     detail = "独显已禁用" + ("，CPU 温度暂无读数" if "CPU" in missing else "")
                 elif missing:
                     detail = f"{'、'.join(missing)} 温度暂无读数"
-            self.status.setText(f"{status}  ·  {detail}")
+            lang.put(self.status, f"{status}  ·  {detail}")
             timestamp = self.worker.latest.get("time")
-            self.timestamp.setText(f"最近采样  {timestamp:%H:%M:%S}" if timestamp else "")
+            lang.put(self.timestamp, f"最近采样  {timestamp:%H:%M:%S}" if timestamp else "")
 
     def poll_ec_events(self):
         if self.quitting or self.ec_events.state() != QProcess.ProcessState.NotRunning:
@@ -1612,7 +1618,7 @@ class Window(QWidget):
             if not fused and not self.acpi_timeouts:
                 self.show_toast(f"EC {failure[1]}失败。详情见「EC 诊断」。", duration=6500)
         if self.ec_notice.text() != message:
-            self.ec_notice.setText(message)
+            lang.put(self.ec_notice, message)
             self.ec_notice.setVisible(bool(message))
         self.refresh_ec_summary()
 
@@ -1642,14 +1648,14 @@ class Window(QWidget):
             except Exception:
                 qdeck_data.Log.exception("Qt 后台任务")
                 if failure_result is NO_FAILURE_RESULT:
-                    self.feedback.setText("操作失败，见运行日志")
+                    lang.put(self.feedback, "操作失败，见运行日志")
                     continue
                 result = failure_result
             try:
                 done(result)
             except Exception:
                 qdeck_data.Log.exception("Qt 后台任务完成回调")
-                self.feedback.setText("操作失败，见运行日志")
+                lang.put(self.feedback, "操作失败，见运行日志")
         if self.quitting:
             return
         self.update_refresh_interval()
@@ -1678,6 +1684,7 @@ class Window(QWidget):
         camera = menu.addAction("内置摄像头", self.toggle_camera)
         menu.addSeparator()
         menu.addAction("退出", self.shutdown)
+        lang.refresh(menu)
 
         def refresh_actions():
             apply.setEnabled(bool(not self.options.sim and self.ec and self.ec.ready and self.worker.running))
@@ -1690,7 +1697,7 @@ class Window(QWidget):
             for action, title, state, busy in ((touchpad, "触摸板", pad, self.touchpad_target is not None),
                                                (camera, "内置摄像头", cam.enabled, self.camera_pending)):
                 verb = "正在切换" if busy else "状态不可用" if state is None else "已开启" if state else "已关闭"
-                action.setText(f"{title} · {verb}")
+                lang.put(action, f"{title} · {verb}")
                 action.setEnabled(state is not None and not busy and (action is touchpad or not self.options.dry_run))
 
         menu.aboutToShow.connect(refresh_actions)
@@ -1860,7 +1867,7 @@ class Window(QWidget):
         if self.worker is None:
             self.finish_shutdown(True)
             return
-        self.status.setText("正在交还风扇控制权…")
+        lang.put(self.status, "正在交还风扇控制权…")
         self.ec.stop_writes()
         self.run_io(self.worker.stop, self.finish_shutdown, failure_result=False)
 
@@ -1879,7 +1886,7 @@ class Window(QWidget):
                 if self.data_destination is not None:
                     self.data_destination = None
                     self.setEnabled(True)
-                self.status.setText("监控已停止 · 再次退出可重试交还")
+                lang.put(self.status, "监控已停止 · 再次退出可重试交还")
                 return
         if hasattr(self, "keyboard_panel"):
             self.keyboard_panel.shutdown()
@@ -1897,7 +1904,7 @@ class Window(QWidget):
             if not started:
                 MessageDialog.warning(self, "更新", "安装包已下载，但无法启动安装。请从 GitHub 发布页打开安装包。")
         if self.data_destination is not None:
-            self.status.setText("正在复制数据…")
+            lang.put(self.status, "正在复制数据…")
 
             def move_data():
                 try:
@@ -1934,7 +1941,7 @@ class Window(QWidget):
         side, sidebar = card()
         side.setProperty("surface", "rail")
         rail = QScrollArea()
-        rail.setFixedWidth(8 * PAGE_INSET)
+        rail.setFixedWidth(10 * PAGE_INSET)
         rail.setWidgetResizable(True)
         rail.setWidget(side)
         nav = QButtonGroup(side)
@@ -1995,7 +2002,7 @@ class Window(QWidget):
         previous = self.setting_panel
         if previous is not None and previous is self.setting_pages.get(index):
             return
-        self.setting_title.setText(tab.text())
+        lang.put(self.setting_title, DESKTOP["settings"][index]["label"])
         if previous is not None:
             previous.hide()
             # These panels persist edits immediately and own no background jobs.
@@ -2011,6 +2018,7 @@ class Window(QWidget):
         if index not in self.setting_pages:
             page = self.setting_builders[index]()
             self.setting_content.addWidget(page)
+            lang.translate_tree(page)
             self.setting_pages[index] = page
         self.setting_panel = self.setting_pages[index]
         self.setting_panel.show()
@@ -2027,6 +2035,9 @@ class Window(QWidget):
         form.setHorizontalSpacing(SECTION_GAP)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        language = lang.selector(ComboBox(), self.cfg.get("ui", "language", default="system"),
+                                 lambda code: self.cfg.set(code, "ui", "language"), self)
+        form.addRow("语言", language)
         units = ComboBox()
         units.addItem("摄氏度 °C", "C")
         units.addItem("华氏度 °F", "F")
@@ -2134,6 +2145,7 @@ class Window(QWidget):
         zoom.toggled.connect(self.set_zoom)
         setting_row(box, "悬浮导航放大", zoom)
         self.theme_library = ComboBox()
+        self.theme_library._literal = True
         self.theme_library.setAccessibleName("我的主题")
         self.theme_library.setMaximumWidth(195)
         self.delete_theme_button = button("删除", self.delete_theme)
@@ -2261,7 +2273,7 @@ class Window(QWidget):
             self.cfg.set(False, "ui", "classic_icon")
             self.refresh_icon()
         else:
-            self.feedback.setText("图标无法打开")
+            lang.put(self.feedback, "图标无法打开")
 
     def reset_icon(self):
         Path(qdeck_data.custom_icon_path()).unlink(missing_ok=True)
@@ -2315,7 +2327,7 @@ class Window(QWidget):
             ready = bool(self.ec and self.ec.can_change_lights and not self.options.dry_run)
             self.light_apply.setVisible(ready)
             self.light_apply.setEnabled(ready and not self.light_write_pending)
-            self.light_status.setText("开关、亮度、灯效和恢复默认用于预览" if ready else "灯光预览")
+            lang.put(self.light_status, "开关、亮度、灯效和恢复默认用于预览" if ready else "灯光预览")
         if self.device_profile.has_fan_control and hasattr(self, "control_group"):
             read_only, follow = self.control_group.buttons()
             available, following = self.fan_control_state() if control_state is None else control_state
@@ -2336,7 +2348,7 @@ class Window(QWidget):
                 text = "通道已就绪。每次启动后均可手动启用跟随曲线。"
             else:
                 text = self.ec.probe_msg
-            self.control_readiness.setText(text)
+            lang.put(self.control_readiness, text)
 
     def light_settings(self, *, preview_profile=None):
         simulation = preview_profile is not None
@@ -2390,12 +2402,12 @@ class Window(QWidget):
             preview.select_zone(zone)
             zone_buttons[zone].setChecked(True)
             keyboard = zone in preview.KEYBOARD_ZONES
-            selection_title.setText(captions[zone])
-            light_toggle.setText("键盘灯光" if keyboard else "灯光")
+            lang.put(selection_title, captions[zone])
+            lang.put(light_toggle, "键盘灯光" if keyboard else "灯光")
             light_toggle.setChecked(preview.lights_on[zone])
-            effect_caption.setText("键盘灯效" if keyboard else "灯效")
-            brightness_caption.setText("键盘亮度" if keyboard else "亮度")
-            hex_color.setText(preview.zone_colors[zone].name().upper())
+            lang.put(effect_caption, "键盘灯效" if keyboard else "灯效")
+            lang.put(brightness_caption, "键盘亮度" if keyboard else "亮度")
+            lang.put(hex_color, preview.zone_colors[zone].name().upper())
             with QSignalBlocker(effect), QSignalBlocker(brightness):
                 effect.clear()
                 for text, key in (("常亮", "static"), ("呼吸", "breathing"), ("多彩循环", "cycle")):
@@ -2404,22 +2416,22 @@ class Window(QWidget):
                     effect.addItem("流光", "wave")
                 effect.setCurrentIndex(effect.findData(preview.effects[zone]))
                 brightness.setValue(preview.brightness[zone])
-            brightness_value.setText(f"{brightness.value()}%")
+            lang.put(brightness_value, f"{brightness.value()}%")
 
         def change_color(text):
             if hex_color.hasAcceptableInput():
                 preview.set_zone_color(preview.active_zone, QColor("#" + text.removeprefix("#")))
 
         def finish_color():
-            hex_color.setText(preview.zone_colors[preview.active_zone].name().upper())
+            lang.put(hex_color, preview.zone_colors[preview.active_zone].name().upper())
 
         def choose_swatch(color):
-            hex_color.setText(color)
+            lang.put(hex_color, color)
             change_color(color)
 
         def change_effect():
             preview.set_zone_lighting(preview.active_zone, brightness.value(), effect.currentData())
-            brightness_value.setText(f"{brightness.value()}%")
+            lang.put(brightness_value, f"{brightness.value()}%")
 
         def reset():
             preview.reset_zone(preview.active_zone)
@@ -2587,7 +2599,7 @@ class Window(QWidget):
         self.fan_restore_confirmed = bool(ok)
         self.update_status()
         if ok:
-            self.feedback.setText("已交还风扇控制权")
+            lang.put(self.feedback, "已交还风扇控制权")
         else:
             MessageDialog.warning(self, "风扇恢复未确认", "请查看运行日志，确认本机是否已恢复自动调度。")
 
@@ -2628,7 +2640,7 @@ class Window(QWidget):
         origin = "QDeck 电源方案" if getattr(self, "standalone_power", False) else "当前电源方案"
         if self.options.sim or self.options.benchmark:
             origin = "模拟档位"
-        self.performance_text.setText(f"{origin} · {info[0]}" if info else "当前使用其他电源方案")
+        lang.put(self.performance_text, f"{origin} · {info[0]}" if info else "当前使用其他电源方案")
 
     def firmware_backend(self):
         if (qdeck_hardware.GmWmiSensors.CODE_MODE not in self.device_profile.firmware_writes
@@ -2711,10 +2723,10 @@ class Window(QWidget):
         elif message and manual:
             MessageDialog.warning(self, "性能模式", message)
         elif message:
-            self.feedback.setText(message)
+            lang.put(self.feedback, message)
         elif ok:
             label = "固件功耗档位" if firmware else "电源方案"
-            self.feedback.setText(f"{label}已切换到「{name}」")
+            lang.put(self.feedback, f"{label}已切换到「{name}」")
 
     def update_performance(self):
         if self.options.sim or self.options.benchmark or self.performance_pending:
@@ -2995,7 +3007,7 @@ class Window(QWidget):
         self.keyboard.set_options(options)
         message = ("已启用按键屏蔽" if self.keyboard.active() else
                    "按键屏蔽启用失败" if options else "按键屏蔽已停用")
-        self.feedback.setText(message)
+        lang.put(self.feedback, message)
         self.show_toast(message)
 
     def hotkey_settings(self):
@@ -3031,7 +3043,7 @@ class Window(QWidget):
             message = f"已注册 {count} 个快捷键" if count else "当前没有已注册的快捷键"
             if self.hotkeys.errors:
                 message += f" · {len(self.hotkeys.errors)} 个注册失败"
-            status.setText(message)
+            lang.put(status, message)
 
         def apply():
             values = {key: edit.text().strip() for key, edit in editors.items()}
@@ -3102,7 +3114,7 @@ class Window(QWidget):
         row(box, self.startup_enable, self.startup_disable,
             button("任务计划程序", lambda: os.startfile("taskschd.msc")))
         if self.options.sim or self.options.benchmark:
-            self.startup_state.setText("当前会话为只读")
+            lang.put(self.startup_state, "当前会话为只读")
             self.startup_enable.setEnabled(False)
             self.startup_disable.setEnabled(False)
         else:
@@ -3124,15 +3136,15 @@ class Window(QWidget):
     def refresh_official_startup(self):
         self.official_disable.setEnabled(False)
         self.official_restore.setEnabled(False)
-        self.official_startup_state.setText("正在读取官方登录任务…")
+        lang.put(self.official_startup_state, "正在读取官方登录任务…")
 
         def completed(result):
             enabled, detail = result
             if enabled is None:
-                self.official_startup_state.setText(detail)
+                lang.put(self.official_startup_state, detail)
             else:
                 state = "已启用" if enabled else "已停用"
-                self.official_startup_state.setText(f"官方登录任务 · {state}")
+                lang.put(self.official_startup_state, f"官方登录任务 · {state}")
             self.official_disable.setEnabled(not self.options.dry_run and enabled is True)
             self.official_restore.setEnabled(not self.options.dry_run and enabled is False)
 
@@ -3149,7 +3161,7 @@ class Window(QWidget):
             return
         self.official_disable.setEnabled(False)
         self.official_restore.setEnabled(False)
-        self.official_startup_state.setText("正在修改官方登录任务…")
+        lang.put(self.official_startup_state, "正在修改官方登录任务…")
 
         def completed(result):
             ok, detail = result
@@ -3174,7 +3186,7 @@ class Window(QWidget):
         command_args = subprocess.list2cmdline(args)
         self.startup_enable.setEnabled(False)
         self.startup_disable.setEnabled(False)
-        self.startup_state.setText("正在读取登录任务…" if operation == "query" else "正在更新登录任务…")
+        lang.put(self.startup_state, "正在读取登录任务…" if operation == "query" else "正在更新登录任务…")
 
         def completed(result):
             state, detail = result
@@ -3185,7 +3197,7 @@ class Window(QWidget):
                 "outdated": "自启仍指向旧版或旧位置，点击「启用」可更新",
                 "stale": "自启目标文件已找不到。可停用，或点击「启用」更新到当前版本。",
             }
-            self.startup_state.setText(captions.get(state, detail))
+            lang.put(self.startup_state, captions.get(state, detail))
             self.startup_enable.setEnabled(state not in {"enabled", "conflict"})
             self.startup_disable.setEnabled(state not in {"missing", "disabled", "conflict"})
             if state == "error" and operation != "query":
@@ -3271,7 +3283,7 @@ class Window(QWidget):
         if failed:
             MessageDialog.warning(self, "部分日志清理失败", f"已清理 {removed} 个日志，{failed} 个文件无法删除。")
         else:
-            self.feedback.setText(f"已清理 {removed} 个日志" if removed else "没有可清理的日志")
+            lang.put(self.feedback, f"已清理 {removed} 个日志" if removed else "没有可清理的日志")
 
     def memory_settings(self):
         frame, box = card("QDeck 与采样进程合计")
@@ -3296,9 +3308,9 @@ class Window(QWidget):
         try:
             main, worker, _ = qdeck_diagnostics.memory_breakdown_mb()
         except OSError:
-            self.process_memory.setText("暂时无法读取进程占用")
+            lang.put(self.process_memory, "暂时无法读取进程占用")
             return
-        self.process_memory.setText(f"物理工作集  {main + worker:.1f} MiB\n"
+        lang.put(self.process_memory, f"物理工作集  {main + worker:.1f} MiB\n"
                                     f"主进程  {main:.1f} MiB  ·  采样进程  {worker:.1f} MiB\n"
                                     "只统计驻留内存，不含换出页。进程间共享页可能重复计数。")
 
@@ -3307,7 +3319,7 @@ class Window(QWidget):
             before, after = result
             self.refresh_process_memory()
             if after:
-                self.feedback.setText(f"工作集 {before:.1f} → {after:.1f} MiB")
+                lang.put(self.feedback, f"工作集 {before:.1f} → {after:.1f} MiB")
             else:
                 MessageDialog.warning(self, "整理失败", "Windows 未能整理 QDeck 工作集。")
 
@@ -3355,14 +3367,14 @@ class Window(QWidget):
         text = "\n".join(lines)
         for summary in summaries:
             if summary is not None and summary.text() != text:
-                summary.setText(text)
+                lang.put(summary, text)
 
     def open_log(self):
         path = qdeck_data.log_path()
         if os.path.isfile(path):
             os.startfile(path)
         else:
-            self.feedback.setText("暂无运行日志")
+            lang.put(self.feedback, "暂无运行日志")
 
     def export_diagnostics(self):
         path = dialog_file(self, "导出诊断报告", "QDeck-diagnostics.txt", "文本 (*.txt)", save=True)
@@ -3373,7 +3385,7 @@ class Window(QWidget):
             return
         self.run_io(lambda: Path(path).write_text(qdeck_diagnostics.build_diagnostic_report(
             self, version=APP_VERSION, probe_buffer=False), encoding="utf-8"),
-                    lambda _result: self.feedback.setText("诊断报告已导出"))
+                    lambda _result: lang.put(self.feedback, "诊断报告已导出"))
 
     def export_adaptation(self):
         path = dialog_file(self.device_dialog or self, "导出机型适配包", "QDeck-adaptation.json", "JSON (*.json)", save=True)
@@ -3384,7 +3396,7 @@ class Window(QWidget):
             report = qdeck_diagnostics.build_adaptation_report(self, version=APP_VERSION)
             Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-        self.run_io(save, lambda _result: self.feedback.setText("机型适配包已导出"))
+        self.run_io(save, lambda _result: lang.put(self.feedback, "机型适配包已导出"))
 
     def about_settings(self):
         from qdeck_update_panel import about_panel
@@ -3408,7 +3420,9 @@ class Window(QWidget):
             ("EC 事件", "「概览 → EC 诊断 → 温控回放」可查看 ACPI 事件前后各 15 秒内的采样。"),
         ):
             frame, box = card(title)
-            box.addWidget(label(description, "muted"))
+            paragraph = label(description, "muted")
+            paragraph.setWordWrap(True)
+            box.addWidget(paragraph)
             main.addWidget(frame)
         main.addStretch()
         return page

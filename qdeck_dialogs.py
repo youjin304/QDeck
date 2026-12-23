@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+import qdeck_i18n as lang
 from qdeck_widgets import GAP, ActionButton, PAGE_INSET, SECTION_GAP, fade_window, label, motion_enabled
 
 
@@ -17,6 +18,7 @@ class DialogMotion:
     closing = False
 
     def showEvent(self, event):
+        lang.translate_tree(self)
         super().showEvent(event)
         self.closing = False
         if motion_enabled():
@@ -103,7 +105,7 @@ class MessageDialog(PanelDialog):
         self.setDefaultButton(StandardButton.No if self.button(StandardButton.No) else StandardButton.Ok)
 
     def setText(self, text):
-        self.message.setText(text)
+        lang.put(self.message, text)
 
     def button(self, choice):
         return self.bar.button(choice)

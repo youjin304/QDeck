@@ -3,6 +3,7 @@
 import ctypes as C
 from ctypes import wintypes as W
 import ntpath
+from dataclasses import dataclass
 
 
 class Adapter(C.Structure):
@@ -48,7 +49,21 @@ class AdvancedColor(C.Structure):
                 ("bits_per_channel", W.UINT)]
 
 
-def active_displays():
+@dataclass(frozen=True)
+class Monitor:
+    device: str
+    identity: str
+    title: str
+    signal: float
+
+
+def monitor_label(target):
+    # The eDP panel may have no friendly name. Its own device path carries its EDID ID.
+    parts = target.path.split("#")
+    return target.name.strip() or (parts[1] if len(parts)>1 else "")
+
+
+def active_displays(*, physical=False):
     user32 = C.windll.user32
     only_active = 2
     paths, modes = W.UINT(), W.UINT()
@@ -72,6 +87,13 @@ def active_displays():
             header = DeviceInfo(2, C.sizeof(TargetName), route.target.adapter, route.target.id)
             target = TargetName(header)
             user32.DisplayConfigGetDeviceInfo(C.byref(target))
+            if physical:
+                t = route.target
+                identity = target.path or f"{t.adapter.high}:{t.adapter.low}:{t.id}"
+                hz = round(t.refresh_numerator / t.refresh_denominator, 2) if t.refresh_denominator else 0
+                displays.setdefault(source.name, []).append(
+                    Monitor(source.name, identity, monitor_label(target), hz))
+                continue
             color = AdvancedColor(DeviceInfo(9, C.sizeof(AdvancedColor),
                                              route.target.adapter, route.target.id))
             advanced = (not user32.DisplayConfigGetDeviceInfo(C.byref(color))

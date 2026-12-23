@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 
+import qdeck_i18n as lang
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QHBoxLayout
 
@@ -71,14 +72,14 @@ class KeyboardPanel(QObject):
         text = f"内置 {inside} 组   ·   外接候选 {outside} 组" if self.devices else "键盘状态不可用"
         if self.phase == "locked":
             text = "内置已屏蔽   ·   外接已验证" if self.filter_mode else "内置已禁用   ·   外接已验证"
-        self.summary.setText(("模拟  ·  " if self.sim else "") + text)
-        self.lock.setText({"locked": "恢复内置键盘", "starting": "取消", "waiting": "取消验证",
+        lang.put(self.summary, ("模拟  ·  " if self.sim else "") + text)
+        lang.put(self.lock, {"locked": "恢复内置键盘", "starting": "取消", "waiting": "取消验证",
                            "stopping": "正在恢复…"}.get(self.phase, "屏蔽内置键盘（实验）" if ready == "filter" else "禁用内置键盘"))
         self.lock.setEnabled((not self.phase and ready and (self.sim or not self.owner.options.dry_run))
                              or self.phase in ("starting", "waiting", "locked"))
         self.clean.setEnabled(self.phase in ("", "clean"))
         if self.phase != "clean":
-            self.clean.setText("清洁 60 秒")
+            lang.put(self.clean, "清洁 60 秒")
         if self.phase == "clean":
             left = math.ceil(self.deadline - time.monotonic())
             if left <= 0:
@@ -86,7 +87,7 @@ class KeyboardPanel(QObject):
                 return
             caption = f"结束清洁  {left} 秒"
             if self.clean.text() != caption:
-                self.clean.setText(caption)
+                lang.put(self.clean, caption)
             hint = "所有键盘普通输入已暂停，点击「结束清洁」立即恢复。" if not self.sim else "模拟倒计时，实际键盘输入不受影响。"
         elif self.phase == "waiting":
             hint = "请保持此窗口在前台，20 秒内在外接键盘上按 F8 验证。"
@@ -105,7 +106,7 @@ class KeyboardPanel(QObject):
                     "点击禁用后，用外接键盘按 F8 验证。清洁模式会暂停所有键盘的普通输入。")
         else:
             hint = "单独禁用需要可识别的内置和外接键盘。清洁模式可独立使用。"
-        self.hint.setText(hint)
+        lang.put(self.hint, hint)
 
     def toggle_clean(self):
         if self.phase == "clean":

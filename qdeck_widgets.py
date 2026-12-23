@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 import qdeck_config
 import qdeck_data
 import qdeck_windows
+import qdeck_i18n as lang
 from qdeck_desktop import DESKTOP
 
 
@@ -235,7 +236,7 @@ class TemperatureTrend(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(QColor(colors["muted"]))
             bounds = self.rect().adjusted(0, 0, 0, top-6-self.height())
-            caption = f"温度趋势 · {len(self.values)} 次" if valid else "等待温度采样"
+            caption = lang.tr("温度趋势 ·") + f" {len(self.values)}" if valid else lang.tr("等待温度采样")
             painter.drawText(bounds, Qt.AlignmentFlag.AlignLeft, caption)
             if valid:
                 painter.drawText(bounds, Qt.AlignmentFlag.AlignRight,
@@ -344,7 +345,7 @@ class PerformanceButton(ActionButton):
             self.face_timer.stop()
         icons = getattr(QApplication.instance(), "state_icons", {})
         only = getattr(QApplication.instance(), "dashboard", {}).get("mode_icons") and self.key in icons
-        self.setText("" if only else self.mode_name)
+        lang.put(self, "" if only else self.mode_name)
         self.setToolTip(self.mode_name if only else "")
         self.frames = icons.get(self.key, []) if self.isChecked() else icons.get(self.key, [])[:1] if only else []
         self.frame = 0
@@ -1219,12 +1220,12 @@ class Plot(QWidget):
         p.setPen(QColor(c["muted"]))
         timeline = QRectF(rect.left(), rect.bottom() + 6, rect.width(), 20)
         p.drawText(timeline, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   f"−{self.window} 分钟")
+                   f"−{self.window} " + lang.tr("分钟"))
         p.drawText(timeline, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
-                   f"−{self.window / 2:g} 分钟")
-        p.drawText(timeline, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "现在")
+                   f"−{self.window / 2:g} " + lang.tr("分钟"))
+        p.drawText(timeline, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lang.tr("现在"))
         if not any(value is not None for _, rows in self.series for _, value in rows):
-            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.empty_text)
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, lang.tr(self.empty_text))
         p.setClipRect(rect.adjusted(-1, -2, 1, 2))
         low, high = self.ticks[0], self.ticks[-1]
         for token, rows in self.series:
@@ -1332,7 +1333,7 @@ class CurvePlot(Plot):
             p.drawText(QRectF(x - 17, r.bottom() + 4, 34, line),
                        Qt.AlignmentFlag.AlignCenter, qdeck_windows.fmt_temp(temp, self.unit()))
         p.drawText(QRectF(r.left(), r.bottom() + 5 + line, r.width(), line),
-                   Qt.AlignmentFlag.AlignCenter, f"温度 {qdeck_windows.TEMP_UNIT_LABEL[self.unit()]}")
+                   Qt.AlignmentFlag.AlignCenter, f"{lang.tr('温度')} {qdeck_windows.TEMP_UNIT_LABEL[self.unit()]}")
         if not self.points:
             return
         path = QPainterPath()
@@ -1384,7 +1385,7 @@ class CurvePlot(Plot):
             temp, pct = hovered
             value = qdeck_windows.fmt_temp(temp, self.unit(), digits=1, with_unit=True)
             draw_readout(p, r, self.point_at(temp, pct, r),
-                         (f"{self.token.upper()}  {value}", f"目标转速  {pct:.1f}%"), c, color)
+                         (f"{self.token.upper()}  {value}", lang.tr("目标转速") + f"  {pct:.1f}%"), c, color)
 
     def mousePressEvent(self, event):
         if not self.editable or not self.bounds().contains(event.position()):

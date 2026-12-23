@@ -1,6 +1,6 @@
 # 可视化排版试用指南
 
-请配套构建 [QDeck](https://github.com/youjin304/QDeck) 和 [主题编辑器](https://github.com/youjin304/QDeckThemeEditor) 的 main 分支。之前的 5.37 和编辑器 1.1.0 构建只认 v1、v2，相同的外部版本号不能保证支持排版。以编辑器是否有「排版与控件」入口及主程序是否支持 v3 为准。
+请配套使用 [QDeck 5.37](https://github.com/youjin304/QDeck/releases/tag/v5.37) 和 [主题编辑器 1.1.0](https://github.com/youjin304/QDeckThemeEditor/releases/tag/v1.1.0) 正式版。早期同版本号的试用构建请手动更新。
 
 1. 在编辑器中导入主题或从预设开始，给作品取一个新名字。点击「排版与控件」。
 2. 选「性能优先」或「双列监控」快速切换概览布局。拖动两张监控卡交换位置。拖到独占一行的设备信息、性能模式或显卡与内屏上会互换整行。也可以选中卡片，用右侧按钮移动。

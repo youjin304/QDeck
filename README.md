@@ -1,5 +1,9 @@
 # QDeck
 
+简体中文 · [繁體中文](docs/i18n/zh-TW.md) · [English](docs/i18n/en.md) · [日本語](docs/i18n/ja.md) · [한국어](docs/i18n/ko.md) · [Deutsch](docs/i18n/de.md) · [Français](docs/i18n/fr.md) · [Español](docs/i18n/es.md) · [Português (Brasil)](docs/i18n/pt-BR.md) · [Italiano](docs/i18n/it.md) · [Русский](docs/i18n/ru.md) · [Türkçe](docs/i18n/tr.md) · [Bahasa Indonesia](docs/i18n/id.md) · [Tiếng Việt](docs/i18n/vi.md) · [Polski](docs/i18n/pl.md)
+
+在「设置 → 显示与文字 → 语言」选择界面语言。复制显示时，列表会分别显示各屏的信号刷新率，桌面分辨率和刷新率设置共享。要分别调整，请用 Win + P 选择扩展。
+
 当前源码版本为 **QDeck 5.37**。[排版、图标与状态表情 v3](docs/Theme-v3.md) · [图层主题制作与兼容指南](docs/Theme-v2.md) · 下载页版本以 Release 标记为准。
 
 **广达笔记本第三方控制台 · Windows x64**
@@ -43,7 +47,7 @@
 
 ### 界面快捷操作
 
-按 `Ctrl+K` 搜索功能，支持输入「显卡」或 `xk`，按回车打开页面。小窗固定为 984 × 720 逻辑像素，工作区不足时自动缩小并保留滚动。按 `F11` 切换全屏，按 `Esc` 返回小窗。可在「设置 → 主题与配色」单独关闭底部导航放大，或关闭界面动效。
+按 `Ctrl+K` 搜索功能，支持输入「显卡」或 `xk`，按回车打开页面。小窗固定为 1120 × 670 逻辑像素，工作区不足时自动缩小并保留滚动。按 `F11` 切换全屏，按 `Esc` 返回小窗。可在「设置 → 主题与配色」单独关闭导航放大，或关闭界面动效。
 
 ## 我的电脑能用哪些功能
 

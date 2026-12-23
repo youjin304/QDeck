@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 
+import qdeck_i18n as lang
 from PySide6.QtCore import QIODevice, QSaveFile, QUrl
 from PySide6.QtGui import QDesktopServices
 
@@ -27,7 +28,7 @@ def about_panel(window, version, *, can_install, install_downloaded):
         tag = release.property("tag")
         page = f"{RELEASES_URL}/tag/{tag}" if tag else RELEASES_URL
         if not QDesktopServices.openUrl(QUrl(page)):
-            status.setText("无法打开浏览器。")
+            lang.put(status, "无法打开浏览器。")
         else:
             window.set_notice("update", "")
 
@@ -43,29 +44,29 @@ def about_panel(window, version, *, can_install, install_downloaded):
         if error != QNetworkReply.NetworkError.NoError:
             qdeck_data.Log.write(f"[update] GitHub HTTP {code or '—'} · {error.name}")
             if code == 404:
-                status.setText("GitHub 暂无可读取的公开发布。")
+                lang.put(status, "GitHub 暂无可读取的公开发布。")
             elif rate_limited:
-                status.setText("GitHub 请求次数已达上限，可打开发布页查看版本。")
+                lang.put(status, "GitHub 请求次数已达上限，可打开发布页查看版本。")
             elif code:
-                status.setText(f"GitHub 返回 HTTP {code}，可打开发布页查看版本。")
+                lang.put(status, f"GitHub 返回 HTTP {code}，可打开发布页查看版本。")
             elif error in (QNetworkReply.NetworkError.TimeoutError,
                            QNetworkReply.NetworkError.OperationCanceledError):
-                status.setText("连接 GitHub 超时，可打开发布页查看版本。")
+                lang.put(status, "连接 GitHub 超时，可打开发布页查看版本。")
             elif error == QNetworkReply.NetworkError.SslHandshakeFailedError:
-                status.setText("GitHub 安全连接建立失败，可打开发布页查看版本。")
+                lang.put(status, "GitHub 安全连接建立失败，可打开发布页查看版本。")
             else:
-                status.setText("无法连接 GitHub，可打开发布页查看版本。")
+                lang.put(status, "无法连接 GitHub，可打开发布页查看版本。")
             return
         try:
             tag, asset = available_update(body, version)
         except ValueError:
-            status.setText("无法识别 GitHub 返回的版本信息。")
+            lang.put(status, "无法识别 GitHub 返回的版本信息。")
             return
-        status.setText(f"发现新版 {tag.removeprefix('v')}" if tag else "当前已是最新正式版。")
+        lang.put(status, f"发现新版 {tag.removeprefix('v')}" if tag else "当前已是最新正式版。")
         window.set_notice("update", f"发现新版本 {tag}" if tag else "")
         if tag:
             release.setProperty("tag", tag)
-            release.setText("查看新版")
+            lang.put(release, "查看新版")
             install.setVisible(bool(asset and installed_build() and not (window.options.sim or window.options.benchmark)))
 
     def request_release(url, *, download=False):
@@ -90,9 +91,9 @@ def about_panel(window, version, *, can_install, install_downloaded):
     def check_for_updates():
         check.setEnabled(False)
         release.setProperty("tag", None)
-        release.setText("打开发布页")
+        lang.put(release, "打开发布页")
         install.hide()
-        status.setText("正在检查 GitHub 发布…")
+        lang.put(status, "正在检查 GitHub 发布…")
         reply = request_release(LATEST_RELEASE_API)
         reply.finished.connect(lambda: finished(reply))
 
@@ -105,17 +106,17 @@ def about_panel(window, version, *, can_install, install_downloaded):
         try:
             directory.mkdir(parents=True, exist_ok=True)
         except OSError:
-            status.setText("无法创建更新目录。可从发布页下载安装包。")
+            lang.put(status, "无法创建更新目录。可从发布页下载安装包。")
             return
         destination = directory / SETUP_NAME
         output = QSaveFile(str(destination), frame)
         if not output.open(QIODevice.OpenModeFlag.WriteOnly):
             output.deleteLater()
-            status.setText("无法写入更新目录。可从发布页下载安装包。")
+            lang.put(status, "无法写入更新目录。可从发布页下载安装包。")
             return
         check.setEnabled(False)
         install.setEnabled(False)
-        status.setText("正在下载更新…")
+        lang.put(status, "正在下载更新…")
         candidate = asset
         digest = hashlib.sha256()
         received = 0
@@ -134,7 +135,7 @@ def about_panel(window, version, *, can_install, install_downloaded):
                 reply.abort()
                 return
             digest.update(bytes(chunk))
-            status.setText(f"正在下载更新… {received * 100 // candidate.size}%")
+            lang.put(status, f"正在下载更新… {received * 100 // candidate.size}%")
 
         def complete_download():
             read_chunk()
@@ -149,10 +150,10 @@ def about_panel(window, version, *, can_install, install_downloaded):
             check.setEnabled(True)
             install.setEnabled(True)
             if success and can_install():
-                status.setText("下载并校验完成，正在退出以安装更新…")
+                lang.put(status, "下载并校验完成，正在退出以安装更新…")
                 install_downloaded(destination)
             elif not success:
-                status.setText("下载或校验失败。可以重试，或打开发布页。")
+                lang.put(status, "下载或校验失败。可以重试，或打开发布页。")
 
         reply.readyRead.connect(read_chunk)
         reply.finished.connect(complete_download)

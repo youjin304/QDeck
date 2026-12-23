@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
 )
 
+import qdeck_i18n as lang
 from qdeck_desktop import DESKTOP, destinations
 from qdeck_dialogs import PanelDialog
 from qdeck_widgets import Navigation, label, motion_enabled
@@ -36,7 +37,7 @@ class ToolbarAction(QPushButton):
 
     def display(self, caption, icon):
         changed = bool(self.text()) and caption != self.text()
-        self.setText(caption)
+        lang.put(self, caption)
         self.setIcon(icon)
         if changed:
             self.transition.stop()
@@ -100,7 +101,7 @@ class Tile(QAbstractButton):
         self.dock = dock
         self.setProperty("dockTile", True)
         self.setProperty("glyph", entry["icon"])
-        self.setText(entry["label"])
+        lang.put(self, entry["label"])
         self.setAccessibleName(self.text())
         self.setCheckable(True)
         self.setMouseTracking(True)
@@ -471,11 +472,18 @@ class CommandPanel(PanelDialog):
     def filter(self, text):
         self.results.clear()
         self.matches = list(destinations(text))
+        if text.strip() and lang.current != "zh-CN":
+            for route in destinations(""):
+                entry = route[1]
+                words = lang.tr(entry["label"]) + " " + lang.tr(entry.get("group", ""))
+                if route not in self.matches and all(t in words.casefold() for t in text.casefold().split()):
+                    self.matches.append(route)
         for section, item in self.matches:
             prefix = item.get("group", "概览" if section == "dialogs" else "")
-            self.results.addItem(f"{prefix}   /   {item['label']}" if prefix else item["label"])
+            title = lang.tr(item["label"])
+            self.results.addItem(f"{lang.tr(prefix)}   /   {title}" if prefix else title)
         self.results.setCurrentRow(0)
-        self.hint.setText("↑ ↓ 选择     Enter 打开     Esc 返回" if self.matches else "没有匹配的功能")
+        lang.put(self.hint, "↑ ↓ 选择     Enter 打开     Esc 返回" if self.matches else "没有匹配的功能")
 
     def move_row(self, delta):
         if self.matches:

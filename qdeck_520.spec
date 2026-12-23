@@ -35,6 +35,7 @@ probe_assets = root / "build_setup"
 resources.extend((str(probe_assets / name), "data") for name in ("ec-probe.exe", *PROBE_ASSEMBLIES)
                  if name != "nbfc.exe")
 resources.extend((str(probe_assets / name), "data/Plugins") for name in PROBE_PLUGINS)
+resources.append((str(assets / "languages"), "data/languages"))
 resources.append((str(root / "LICENSE"), "."))
 resources.append((str(assets / "licenses"), "licenses"))
 resources.append((str(assets / "icons" / "lucide"), "data/icons/lucide"))

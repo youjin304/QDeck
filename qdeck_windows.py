@@ -1018,35 +1018,37 @@ def current_refresh_rate(device=None):
         return None
 
 
+def display_choices(device, current):
+    """Return only combinations advertised for the selected desktop source."""
+    choices = {}
+    def include(dm):
+        size = (dm.dmPelsWidth, dm.dmPelsHeight)
+        if min(size) > 0 and dm.dmDisplayFrequency > 1:
+            choices.setdefault(size, set()).add(dm.dmDisplayFrequency)
+    include(current)
+    for index in range(4096):
+        dm = display_mode(device, index)
+        if dm is None:
+            break
+        if (dm.dmBitsPerPel, dm.dmDisplayOrientation, dm.dmDisplayFlags) == (
+                current.dmBitsPerPel, current.dmDisplayOrientation, current.dmDisplayFlags):
+            include(dm)
+    return {key: sorted(rates) for key, rates in choices.items()}
+
+
 def list_refresh_rates(device=None, *, current_mode=None):
     """当前分辨率下可选的刷新率列表（升序）。"""
     try:
         cur = current_mode if current_mode is not None else display_mode(device)
         if cur is None:
             return []
-        w, h = int(cur.dmPelsWidth), int(cur.dmPelsHeight)
-        rates = set()
-        i = 0
-        while i < 512:
-            dm = display_mode(device, i)
-            if dm is None:
-                break
-            if (int(dm.dmPelsWidth) == w and int(dm.dmPelsHeight) == h
-                    and dm.dmBitsPerPel == cur.dmBitsPerPel
-                    and dm.dmDisplayOrientation == cur.dmDisplayOrientation
-                    and dm.dmDisplayFlags == cur.dmDisplayFlags
-                    and dm.dmDisplayFrequency > 1):
-                rates.add(int(dm.dmDisplayFrequency))
-            i += 1
-        if cur.dmDisplayFrequency > 1:
-            rates.add(int(cur.dmDisplayFrequency))
-        return sorted(rates)
+        return display_choices(device, cur).get((cur.dmPelsWidth, cur.dmPelsHeight), [])
     except Exception:
         Log.exception("list_refresh_rates")
         return []
 
 
-def set_refresh_rate(hz: int, device=None, *, persist=True) -> tuple:
+def set_refresh_rate(hz: int, device=None, *, persist=True, resolution=None) -> tuple:
     """切换刷新率。返回 (是否成功, 说明)。
 
     走 ChangeDisplaySettingsExW —— 纯显示 API，不碰 EC、不需要管理员。
@@ -1059,13 +1061,15 @@ def set_refresh_rate(hz: int, device=None, *, persist=True) -> tuple:
             ctypes.c_wchar_p, ctypes.POINTER(DEVMODEW), ctypes.c_void_p,
             wintypes.DWORD, ctypes.c_void_p]
         u.ChangeDisplaySettingsExW.restype = ctypes.c_long
-        if hz not in list_refresh_rates(device):
-            return False, f"当前分辨率不支持 {hz}Hz"
         dm = display_mode(device)
         if dm is None:
             return False, "读不到当前显示设置"
+        size = resolution or (dm.dmPelsWidth, dm.dmPelsHeight)
+        if hz not in display_choices(device, dm).get(size, ()):
+            return False, f"当前分辨率不支持 {hz}Hz"
+        dm.dmPelsWidth, dm.dmPelsHeight = size
         dm.dmDisplayFrequency = int(hz)
-        dm.dmFields |= DM_DISPLAYFREQUENCY
+        dm.dmFields = DM_DISPLAYFREQUENCY | 0x00080000 | 0x00100000  # DM_PELSWIDTH | DM_PELSHEIGHT
         rc = u.ChangeDisplaySettingsExW(device, ctypes.byref(dm), None, 2, None)  # CDS_TEST
         if rc == DISP_CHANGE_SUCCESSFUL:
             flags = CDS_UPDATEREGISTRY if persist else 0
