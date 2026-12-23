@@ -341,9 +341,10 @@ def display_settings(window):
     available = label("—", "muted", numeric=True)
     colors = label("—", "muted")
     colors.setWordWrap(True)
-    for widget in (screens, rates, profiles):
+    for widget in (screens, sizes, rates, profiles):
         widget.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     screens.setMinimumContentsLength(19)
+    sizes.setMinimumContentsLength(15)
     rates.setMinimumContentsLength(9)
     profiles.setMinimumContentsLength(16)
     profiles.currentTextChanged.connect(profiles.setToolTip)
