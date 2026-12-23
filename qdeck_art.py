@@ -50,11 +50,13 @@ class Art(QWidget):
 def install(window,theme):
     app=QApplication.instance()
     from qdeck_theme_pack import default_layout
+    app.imported_theme = theme is not None
     app.dashboard = (theme or {}).get("layout") or default_layout()
     from qdeck_theme_pack import decode_icon
     app.state_icons = {key: [decode_icon(frame) for frame in frames]
                        for key, frames in app.dashboard["faces"].items()}
-    for choice in getattr(window, "performance_buttons", {}).values():
+    from qdeck_widgets import PerformanceButton
+    for choice in window.findChildren(PerformanceButton):
         choice.refresh_face()
     if hasattr(window, "dashboard_box"):
         arrange(window)
@@ -88,17 +90,28 @@ def install(window,theme):
 
 def extra_style(window):
     c=window.theme_colors
-    if window.wall is None: return ""
+    from qdeck_theme_pack import highlight_style
+    spec = QApplication.instance().dashboard
+    variant = spec.get("highlight", 0)
+    skin = ""
+    if QApplication.instance().imported_theme:
+        for prop, radius in (("navSelection", 14), ("sectionSelection", 8), ("railSelection", 8)):
+            skin += f'QFrame[{prop}="true"] {{' + highlight_style(c, variant, radius) + '}\n'
+        skin += 'QPushButton[side="true"]:checked { background:transparent; border-color:transparent; }'
+        skin += 'QPushButton[side="true"]:checked:hover, QPushButton[segment="true"]:checked:hover { background:transparent; border-color:transparent; }'
+        skin += 'QPushButton[side="true"]:checked:focus { background:transparent; border-color:transparent; }'
+        skin += 'QPushButton[segment="true"]:checked:focus { background:transparent; border-color:transparent; }'
+    if window.wall is None:
+        return skin
     return """
     QFrame[card="true"] {{ border:1px solid {line}; }}
     QPushButton:hover:enabled {{ border-color:{popup_line}; }}
     QPushButton:pressed:enabled {{ background:{selection}; color:{accent}; }}
     QPushButton:disabled {{ border-color:transparent; }}
-    QPushButton[side="true"]:checked {{ background:{selection}; }}
-    QFrame[navSelection="true"] {{ border-radius:8px; }}
+
     QPushButton[primary="true"]:hover {{ background:{text}; color:{on_accent}; }}
     QToolTip {{border:1px solid {popup_line}; background:{popup_bg};}}
-    """.format(**c)
+    """.format(**c) + skin
 
 
 def arrange(window):

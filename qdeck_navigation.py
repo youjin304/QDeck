@@ -4,7 +4,7 @@ from math import cos, hypot, pi, sin
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractButton, QBoxLayout, QLabel, QLineEdit, QListWidget,
+    QApplication, QAbstractButton, QBoxLayout, QLabel, QLineEdit, QListWidget,
     QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
 )
 
@@ -142,9 +142,16 @@ class Tile(QAbstractButton):
             return
         super().keyPressEvent(event)
 
+    def focusInEvent(self, event):
+        self.keyboard_focus = event.reason() != Qt.FocusReason.MouseFocusReason
+        super().focusInEvent(event)
+
     def paintEvent(self, event):
         colors = self.dock.palette_colors()
+        keyboard_focus = self.hasFocus() and getattr(self, "keyboard_focus", True)
         active = self.isChecked()
+        variant = getattr(QApplication.instance(), "dashboard", {}).get("highlight", 0)
+        radius = 16 if variant == 3 else 14
         if self.dock.rail:
             with QPainter(self) as p:
                 p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
@@ -152,7 +159,7 @@ class Tile(QAbstractButton):
                 if self.underMouse() and not active:
                     p.setBrush(QColor(colors["soft"]))
                     p.drawRoundedRect(self.rect(),8,8)
-                if active:
+                if active and not variant:
                     p.setBrush(QColor(colors["accent"]))
                     p.drawRoundedRect(1,10,4,22,2,2)
                 p.save()
@@ -174,9 +181,9 @@ class Tile(QAbstractButton):
                 if self.badge:
                     p.setPen(QColor(colors["warning"]))
                     p.drawText(self.rect().adjusted(0,0,-5,0),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,self.badge)
-                if self.hasFocus():
+                if keyboard_focus:
                     p.setBrush(Qt.BrushStyle.NoBrush)
-                    p.drawRoundedRect(self.rect().adjusted(1,1,-1,-1),9,9)
+                    p.drawRoundedRect(self.rect().adjusted(1,1,-1,-1),radius,radius)
             return
         ink = colors["accent" if active else "muted"]
         size = DOCK["icon"] + (DOCK["peak"] - DOCK["icon"]) * self.zoom
@@ -199,9 +206,9 @@ class Tile(QAbstractButton):
             p.setOpacity(1)
             p.setPen(QColor(ink))
             p.drawText(self.rect().adjusted(0, bottom + 1, 0, -3), Qt.AlignmentFlag.AlignCenter, self.text())
-            if self.hasFocus() and self.window().isActiveWindow():
+            if keyboard_focus and self.window().isActiveWindow():
                 p.setPen(QPen(QColor(colors["accent"]), 1.5))
-                p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 14, 14)
+                p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), radius, radius)
             if self.badge:
                 font = self.font()
                 font.setPixelSize(10)

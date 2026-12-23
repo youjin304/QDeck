@@ -43,6 +43,7 @@ CARDS = dict(device="设备信息", cpu="CPU", gpu="GPU", memory="内存与显�
              performance="性能模式", graphics="显卡与内屏")
 METRICS = ("cpu", "gpu", "memory")
 FACES = dict(PowerSaving="办公 · 选中", Game="游戏 · 选中", HighPerformance="狂暴 · 选中",
+             fan_custom="自定义模式 · 选中", fan_read="只读监控 · 选中", fan_follow="跟随曲线 · 选中",
              switch_on="开关 · 开", switch_off="开关 · 关")
 
 
@@ -52,9 +53,18 @@ def default_layout():
                 headers=dict.fromkeys(METRICS, 0), nav_icons=False, mode_icons=False)
 
 
+def highlight_style(colors, variant, radius):
+    # Color values pass the theme palette validator before rendering.
+    border = "2px solid " + colors["accent"] if variant == 2 else "0"
+    corner = 16 if variant == 3 else radius
+    return f"background:{colors['selection']}; border:{border}; border-radius:{corner}px;"
+
+
 def check_layout(layout):
-    if not isinstance(layout, dict) or set(layout) != set(default_layout()):
+    if not isinstance(layout, dict) or set(layout) - {"highlight"} != set(default_layout()):
         raise ValueError("排版字段无效")
+    if type(layout.get("highlight", 0)) is not int or layout.get("highlight", 0) not in range(4):
+        raise ValueError("高亮样式无效")
     rows, widths = layout["rows"], layout["widths"]
     if not isinstance(rows, list) or not 4 <= len(rows) <= 6:
         raise ValueError("行数无效")

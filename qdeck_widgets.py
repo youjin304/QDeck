@@ -326,7 +326,9 @@ class ActionButton(QPushButton):
             painter.setPen(QPen(ink, 1.5) if keyboard else Qt.PenStyle.NoPen)
             ink.setAlpha(round((18 if self.property("segment") else 40) * pulse))
             painter.setBrush(ink)
-            painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 7, 7)
+            variant = getattr(QApplication.instance(), "dashboard", {}).get("highlight")
+            radius = 16 if variant == 3 else 8 if self.property("segment") or self.property("side") else 7
+            painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), radius, radius)
 
 
 class PerformanceButton(ActionButton):
@@ -344,7 +346,7 @@ class PerformanceButton(ActionButton):
         if self.face_timer:
             self.face_timer.stop()
         icons = getattr(QApplication.instance(), "state_icons", {})
-        only = getattr(QApplication.instance(), "dashboard", {}).get("mode_icons") and self.key in icons
+        only = not self.property("segmentFan") and getattr(QApplication.instance(), "dashboard", {}).get("mode_icons") and self.key in icons
         lang.put(self, "" if only else self.mode_name)
         self.setToolTip(self.mode_name if only else "")
         self.frames = icons.get(self.key, []) if self.isChecked() else icons.get(self.key, [])[:1] if only else []
@@ -461,7 +463,7 @@ class AnimatedMenu(QMenu):
 class Selection(QFrame):
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self.property("sectionSelection"):
+        if self.property("sectionSelection") and not getattr(QApplication.instance(), "dashboard", {}).get("highlight"):
             with QPainter(self) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setPen(Qt.PenStyle.NoPen)

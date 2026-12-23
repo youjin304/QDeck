@@ -1,5 +1,7 @@
 # 图层主题制作指南
 
+[繁體中文](i18n/zh-TW/docs/Theme-v2.md) · [English](i18n/en/docs/Theme-v2.md) · [日本語](i18n/ja/docs/Theme-v2.md) · [한국어](i18n/ko/docs/Theme-v2.md) · [Deutsch](i18n/de/docs/Theme-v2.md) · [Français](i18n/fr/docs/Theme-v2.md) · [Español](i18n/es/docs/Theme-v2.md) · [Português (Brasil)](i18n/pt-BR/docs/Theme-v2.md) · [Italiano](i18n/it/docs/Theme-v2.md) · [Русский](i18n/ru/docs/Theme-v2.md) · [Türkçe](i18n/tr/docs/Theme-v2.md) · [Bahasa Indonesia](i18n/id/docs/Theme-v2.md) · [Tiếng Việt](i18n/vi/docs/Theme-v2.md) · [Polski](i18n/pl/docs/Theme-v2.md)
+
 [QDeck 5.37 源码](https://github.com/youjin304/QDeck) 与 [主题编辑器 1.1.0 源码](https://github.com/youjin304/QDeckThemeEditor) 共用 qdeck_theme_pack.py。下载页的旧版程序只支持 v1。
 
 1. 在编辑器打开模板，填写名称，分别检查浅色和深色。两种模式共用一组透明素材。

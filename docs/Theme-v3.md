@@ -1,5 +1,7 @@
 # 可视化排版试用指南
 
+[繁體中文](i18n/zh-TW/docs/Theme-v3.md) · [English](i18n/en/docs/Theme-v3.md) · [日本語](i18n/ja/docs/Theme-v3.md) · [한국어](i18n/ko/docs/Theme-v3.md) · [Deutsch](i18n/de/docs/Theme-v3.md) · [Français](i18n/fr/docs/Theme-v3.md) · [Español](i18n/es/docs/Theme-v3.md) · [Português (Brasil)](i18n/pt-BR/docs/Theme-v3.md) · [Italiano](i18n/it/docs/Theme-v3.md) · [Русский](i18n/ru/docs/Theme-v3.md) · [Türkçe](i18n/tr/docs/Theme-v3.md) · [Bahasa Indonesia](i18n/id/docs/Theme-v3.md) · [Tiếng Việt](i18n/vi/docs/Theme-v3.md) · [Polski](i18n/pl/docs/Theme-v3.md)
+
 请配套使用 [QDeck 5.37](https://github.com/youjin304/QDeck/releases/tag/v5.37) 和 [主题编辑器 1.1.0](https://github.com/youjin304/QDeckThemeEditor/releases/tag/v1.1.0) 正式版。早期同版本号的试用构建请手动更新。
 
 1. 在编辑器中导入主题或从预设开始，给作品取一个新名字。点击「排版与控件」。
@@ -33,3 +35,11 @@
 勾选侧栏仅显示图标以默认收起侧栏，仍可通过菜单按钮展开。侧栏图案可在「图标与弹窗」中更换。性能模式仅显示表情时，未选中项展示第一帧，缺图则保留文字。报警、温度、状态、数值和操作说明保留。图标与文字的设置需要点击保存显示方式，再点完成。
 
 layout.headers 必含 cpu、gpu、memory。0、1、2 分别为并排、替换、原图标，加 3 表示隐藏标题。nav_icons、mode_icons 为布尔值，控制侧栏及性能按钮文字。老主题不变。
+
+## 选中高亮
+
+请同时更新两个程序。排版与控件中的选中高亮可设置导航、设置列表及分段按钮。风扇档位复用性能表情，调度和自定义档位可单独设置。旧构建可能拒绝扩展字段。需要兼容时选择默认高亮并清除新增表情。
+
+0 = 默认 · 1 = 纯色 · 2 = 描边 · 3 = 胶囊
+
+ `layout.highlight` · `layout.faces.fan_custom` · `layout.faces.fan_read` · `layout.faces.fan_follow`

@@ -119,12 +119,17 @@ class FontChoices(ComboBox):
         super().showPopup()
 
 
-def segmented(layout, values, current, changed):
+def segmented(layout, values, current, changed, *, faces=None):
     navigation = Navigation(subtle=True)
     layout.addWidget(navigation)
     group = QButtonGroup(navigation)
     for key, caption in values:
-        widget = button(caption, lambda checked=False, key=key: changed(key))
+        if faces:
+            widget = PerformanceButton(caption, faces[key])
+            widget.setProperty("segmentFan", True)
+            widget.clicked.connect(lambda checked=False, key=key: changed(key))
+        else:
+            widget = button(caption, lambda checked=False, key=key: changed(key))
         widget.setProperty("segment", True)
         widget.setProperty("modeKey", key)
         widget.setCheckable(True)
@@ -629,6 +634,8 @@ class Window(QWidget):
         chosen = mode if mode in dict(THEMES) else "system"
         effective = system_theme() if chosen in ("system", "custom") else chosen
         saved = self.selected_theme() if chosen == "custom" else None
+        if chosen == "custom" and not saved:
+            chosen = "system"
         self.theme_style = saved["style"] if saved else {}
         app = QApplication.instance()
         app.theme_icons = {}
@@ -640,17 +647,6 @@ class Window(QWidget):
             if variant in ("light", "dark"):
                 effective = variant
         palette = saved[effective].copy() if saved else colors(effective)
-        if chosen == "custom" and not saved:
-            custom = self.cfg.get("ui", "colors", default={}) or {}
-            if not isinstance(custom, dict):
-                custom = {}
-            for name, key in (("bg", "bg"), ("card", "card"), ("text", "text"),
-                              ("muted", "muted"), ("line", "line"), ("accent", "accent"),
-                              ("on_accent", "on_accent"), ("cpu", "cpu_color"),
-                              ("gpu", "gpu_color"), ("soft", "card2")):
-                value = QColor(str(custom.get(key, "")))
-                if value.isValid():
-                    palette[name] = value.name()
         self.theme_choice, self.effective_theme, self.theme_colors = chosen, effective, palette
         q = QPalette()
         for role, key in ((QPalette.ColorRole.Window, "bg"), (QPalette.ColorRole.WindowText, "text"),
@@ -917,7 +913,9 @@ class Window(QWidget):
         frame, box = card("风扇模式")
         modes = QHBoxLayout()
         self.mode_group = segmented(modes, [(name, name) for name in qdeck_config.MODE_ORDER],
-                                    self.mode(), self.select_mode)
+                                    self.mode(), self.select_mode,
+                                    faces={"办公模式": "PowerSaving", "游戏模式": "Game",
+                                           "狂暴模式": "HighPerformance", "自定义模式": "fan_custom"})
         self.mode_group.parent().set_mode_track()
         box.addLayout(modes)
         controls = QHBoxLayout()
@@ -2159,7 +2157,7 @@ class Window(QWidget):
     def set_motion(self, enabled):
         QApplication.instance().setProperty("qdeckMotion", enabled)
         self.cfg.set(enabled, "ui", "animations")
-        for choice in getattr(self, "performance_buttons", {}).values():
+        for choice in self.findChildren(PerformanceButton):
             choice.refresh_face()
         self.navigation.set_effect(self.theme_style.get("motion", 0))
         if not enabled:
@@ -2186,18 +2184,22 @@ class Window(QWidget):
     def refresh_themes(self):
         from qdeck_theme_pack import library
         self.theme_library.clear()
-        self.theme_library.addItem("原有配色", "")
         for name in library(self.cfg):
             self.theme_library.addItem(name, name)
         selected = self.selected_theme()
-        self.theme_library.setCurrentIndex(self.theme_library.findData(selected["name"]) if selected else 0)
+        self.theme_library.setCurrentIndex(self.theme_library.findData(selected["name"]) if selected else -1)
+        self.theme_library.setVisible(bool(self.theme_library.count()))
+        self.delete_theme_button.setVisible(bool(self.theme_library.count()))
+        self.theme_group.buttons()[-1].setVisible(bool(selected))
         self.delete_theme_button.setEnabled(bool(selected))
 
     def choose_theme(self, index):
+        if not 0 <= index < self.theme_library.count():
+            return
         self.cfg.set(self.theme_library.itemData(index), "ui", "active_theme", save=False)
         self.set_theme("custom")
         self.theme_group.buttons()[-1].setChecked(True)
-        self.delete_theme_button.setEnabled(index > 0)
+        self.refresh_themes()
 
     def delete_theme(self):
         from qdeck_theme_pack import library
@@ -2299,7 +2301,7 @@ class Window(QWidget):
             follow_text = "跟随曲线不可用"
         available, following = self.fan_control_state()
         self.control_group = segmented(box, ((True, "只读监控"), (False, follow_text)),
-                                       not following, self.change_mode)
+                                       not following, self.change_mode, faces={True: "fan_read", False: "fan_follow"})
         follow = self.control_group.buttons()[1]
         if not supported:
             follow.setEnabled(False)
