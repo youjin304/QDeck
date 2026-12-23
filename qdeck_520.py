@@ -660,6 +660,8 @@ class Window(QWidget):
         qdeck_art.install(self,saved)
         QPixmapCache.clear()
         self.refresh_style()
+        if self.isVisible():
+            self.apply_caption_theme()
         if not persist:
             self.setWindowIcon(self.app_icon())
         if persist:
@@ -1779,8 +1781,14 @@ class Window(QWidget):
             self.release_history_plot_data()
         self.show_toast("QDeck 已收进托盘。点击托盘图标可打开。")
 
+    def apply_caption_theme(self):
+        if QApplication.platformName() == "windows":
+            qdeck_windows.set_caption_colors(int(self.winId()), self.theme_colors["bg"],
+                                             self.theme_colors["text"])
+
     def showEvent(self, event):
         super().showEvent(event)
+        self.apply_caption_theme()
         if self.worker:
             self.worker.history_only = False
         if self.active_page is None:
@@ -2147,10 +2155,11 @@ class Window(QWidget):
         self.theme_library.setAccessibleName("我的主题")
         self.theme_library.setMaximumWidth(195)
         self.delete_theme_button = button("删除", self.delete_theme)
-        self.refresh_themes()
         self.theme_library.activated.connect(self.choose_theme)
         setting_row(box, "我的主题", self.theme_library, self.delete_theme_button,
                     button("导入主题", self.import_theme, primary=True))
+        # setVisible(True) on an unparented widget would show a separate window.
+        self.refresh_themes()
         setting_row(box, "独立主题编辑器", button("前往 GitHub 下载", self.theme_download), last=True)
         return frame
 

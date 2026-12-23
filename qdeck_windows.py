@@ -18,6 +18,28 @@ from qdeck_power import ac_line_status
 OEM_CONTROL_CENTER_PROCESSES = ("ControlCenter.exe", "ControlCenterDaemon.exe", "ControlCenterDemo.exe")
 
 
+def set_caption_colors(hwnd, background, text):
+    """Keep Windows non-client controls and defer to system high contrast."""
+    if sys.platform != "win32" or sys.getwindowsversion().build < 22000:
+        return
+
+    class HighContrast(ctypes.Structure):
+        _fields_ = [("size", wintypes.UINT), ("flags", wintypes.DWORD),
+                    ("scheme", wintypes.LPWSTR)]
+
+    try:
+        info = HighContrast(ctypes.sizeof(HighContrast))
+        if not ctypes.windll.user32.SystemParametersInfoW(0x0042, info.size, ctypes.byref(info), 0):
+            return
+        set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        for attribute, color in ((35, background), (36, text)):  # DWMWA_CAPTION_COLOR, TEXT_COLOR
+            value = 0xFFFFFFFF if info.flags & 1 else int.from_bytes(bytes.fromhex(color[1:]), "little")
+            ref = wintypes.DWORD(value)
+            set_attribute(wintypes.HWND(hwnd), attribute, ctypes.byref(ref), ctypes.sizeof(ref))
+    except (AttributeError, OSError, ValueError):
+        return  # Native frame colors are optional.
+
+
 def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
