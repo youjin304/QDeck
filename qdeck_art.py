@@ -13,6 +13,9 @@ class Art(QWidget):
 
     def refresh(self):
         entry = getattr(QApplication.instance(), 'artwork', {}).get(self.key)
+        spec = getattr(QApplication.instance(), "dashboard", {})
+        if spec.get("headers", {}).get(self.key, 0) % 3:
+            entry = None
         self.entry=entry
         if not entry: self.hide()
         if entry:
@@ -46,10 +49,23 @@ class Art(QWidget):
 
 def install(window,theme):
     app=QApplication.instance()
+    from qdeck_theme_pack import default_layout
+    app.dashboard = (theme or {}).get("layout") or default_layout()
+    from qdeck_theme_pack import decode_icon
+    app.state_icons = {key: [decode_icon(frame) for frame in frames]
+                       for key, frames in app.dashboard["faces"].items()}
+    for choice in getattr(window, "performance_buttons", {}).values():
+        choice.refresh_face()
+    if hasattr(window, "dashboard_box"):
+        arrange(window)
     app.artwork={k:(v,picture(v["image"])) for k,v in (theme or {}).get("layers",{}).items()}
     for w in window.findChildren(Art): w.refresh()
+    for w in getattr(window, "metric_headers", []):
+        w.refresh_header()
+    if hasattr(window, "rail"):
+        set_rail(window)
     window.wall = None
-    if theme and theme.get("version")==2:
+    if theme and theme.get("version") in (2, 3):
         item,pix=app.artwork.get("tile",(None,None))
         n=item["size"] if item else 44
         tile=QPixmap(n,n)
@@ -83,3 +99,30 @@ def extra_style(window):
     QPushButton[primary="true"]:hover {{ background:{text}; color:{on_accent}; }}
     QToolTip {{border:1px solid {popup_line}; background:{popup_bg};}}
     """.format(**c)
+
+
+def arrange(window):
+    from PySide6.QtWidgets import QHBoxLayout
+    from qdeck_theme_pack import METRICS
+    spec = QApplication.instance().dashboard
+    box = window.dashboard_box
+    while box.count():
+        row = box.takeAt(0).layout()
+        while row.count():
+            row.takeAt(0)
+        row.deleteLater()
+    box.setSpacing(spec["gap"])
+    for keys in spec["rows"]:
+        row = QHBoxLayout()
+        row.setSpacing(spec["gap"])
+        for key in keys:
+            row.addWidget(window.dashboard_cards[key], spec["widths"].get(key, 1))
+        box.addLayout(row, int(keys[0] in METRICS))
+
+
+def set_rail(window):
+    narrow = QApplication.instance().dashboard["nav_icons"] or window.rail_collapsed
+    window.rail.setFixedWidth(56 if narrow else 152)
+    for tab in window.nav.buttons():
+        tab.setAccessibleName(tab.text())
+        tab.setToolTip(tab.text() if narrow else "")

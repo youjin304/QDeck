@@ -328,6 +328,50 @@ class ActionButton(QPushButton):
             painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 7, 7)
 
 
+class PerformanceButton(ActionButton):
+    def __init__(self, text, key):
+        super().__init__(text)
+        self.key = key
+        self.mode_name = text
+        self.setAccessibleName(text)
+        self.face_timer = None
+        self.frames = []
+        self.setIconSize(QSize(24, 24))
+        self.toggled.connect(self.refresh_face)
+
+    def refresh_face(self):
+        if self.face_timer:
+            self.face_timer.stop()
+        icons = getattr(QApplication.instance(), "state_icons", {})
+        only = getattr(QApplication.instance(), "dashboard", {}).get("mode_icons") and self.key in icons
+        self.setText("" if only else self.mode_name)
+        self.setToolTip(self.mode_name if only else "")
+        self.frames = icons.get(self.key, []) if self.isChecked() else icons.get(self.key, [])[:1] if only else []
+        self.frame = 0
+        self.setIcon(self.frames[0] if self.frames else QIcon())
+        if len(self.frames) > 1 and motion_enabled() and self.isVisible():
+            if self.face_timer is None:
+                self.face_timer = QTimer(self, interval=160)
+                self.face_timer.timeout.connect(self.advance_face)
+            self.face_timer.start()
+
+    def advance_face(self):
+        if not self.isVisible() or not motion_enabled() or not self.frames:
+            self.refresh_face()
+            return
+        self.frame = (self.frame + 1) % len(self.frames)
+        self.setIcon(self.frames[self.frame])
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_face()
+
+    def hideEvent(self, event):
+        if self.face_timer:
+            self.face_timer.stop()
+        super().hideEvent(event)
+
+
 def button(text, action, *, primary=False, icon=None):
     widget = ActionButton(text)
     widget.clicked.connect(action)
@@ -547,9 +591,23 @@ class Switch(QCheckBox):
             painter.setOpacity(1 if self.isEnabled() else 0.45)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(track_color)
-            painter.drawRoundedRect(track, 10, 10)
+            shape = getattr(QApplication.instance(), "dashboard", {}).get("switch", 0)
+            radius = (10, 5, 10)[shape]
+            painter.drawRoundedRect(track, radius, radius)
             painter.setBrush(palette.highlightedText().color() if self.isChecked() else palette.base().color())
-            painter.drawEllipse(QRectF(3 + 16 * self.position, track.y() + 3, 14, 14))
+            thumb = QRectF(3 + 16 * self.position, track.y() + 3, 14, 14)
+            if shape == 1:
+                painter.drawRoundedRect(thumb, 3, 3)
+            else:
+                painter.drawEllipse(thumb)
+            slot = "switch_on" if self.isChecked() else "switch_off"
+            frames = getattr(QApplication.instance(), "state_icons", {}).get(slot)
+            if frames:
+                frames[0].paint(painter, thumb.toRect())
+            elif shape == 2:
+                painter.setPen(QPen(track_color, 2))
+                painter.drawLine(thumb.center() - QPointF(0, 3),
+                                 thumb.center() + QPointF(0, 3))
             if self.hasFocus():
                 painter.setPen(QPen(accent, 1))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -902,9 +960,28 @@ class OverviewIcon(QWidget):
         self.name, self.palette_colors = name, palette
         size = 28 if large else 24
         self.setFixedSize(size, size)
+        self.replacement = None
+
+    def refresh_header(self):
+        app = QApplication.instance()
+        mode = app.dashboard["headers"][self.name]
+        entry = app.artwork.get(self.name)
+        self.replacement = entry if mode % 3 == 1 else None
+        self.caption.setVisible(mode < 3)
+        self.setAccessibleName(self.caption.text())
+        self.setToolTip(self.caption.text())
+        size = min(42, max(24, entry[0]["size"])) if self.replacement else 24
+        self.setFixedSize(size, size)
+        self.update()
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
+            if self.replacement:
+                data, image = self.replacement
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.setOpacity(max(.5, data["opacity"]/100))
+                painter.drawPixmap(self.rect(), image)
+                return
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             offset = (self.width() - 20) / 2
             painter.translate(offset, offset)
@@ -1279,8 +1356,29 @@ class CurvePlot(Plot):
         radius = 4
         if self.markers.state() == QVariantAnimation.State.Running and motion_enabled():
             radius += 2.5 * math.sin(math.pi * self.markers.currentValue())
+        shape = getattr(QApplication.instance(), "dashboard", {}).get("marker", 0)
+        if shape == 2:
+            radius *= .82
         for point in self.points:
-            p.drawEllipse(self.point_at(*point, r), radius, radius)
+            center = self.point_at(*point, r)
+            if shape == 3:
+                p.save()
+                p.translate(center)
+                p.drawEllipse(QPointF(0, 0), radius, radius)
+                for _ in range(6):
+                    p.drawLine(QPointF(0, 0), QPointF(0, -radius-2))
+                    p.drawLine(QPointF(0, -radius+.6), QPointF(1.6, -radius-1))
+                    p.rotate(60)
+                p.restore()
+            elif shape:
+                p.save()
+                p.translate(center)
+                if shape == 2:
+                    p.rotate(45)
+                p.drawRoundedRect(QRectF(-radius, -radius, 2*radius, 2*radius), 1, 1)
+                p.restore()
+            else:
+                p.drawEllipse(center, radius, radius)
         hovered = self.hover_value(r)
         if hovered is not None:
             temp, pct = hovered

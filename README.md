@@ -1,6 +1,6 @@
 # QDeck
 
-当前源码版本为 **QDeck 5.37**。[图层主题制作与兼容指南](docs/Theme-v2.md) · 下载页版本以 Release 标记为准。
+当前源码版本为 **QDeck 5.37**。[排版、图标与状态表情 v3](docs/Theme-v3.md) · [图层主题制作与兼容指南](docs/Theme-v2.md) · 下载页版本以 Release 标记为准。
 
 **广达笔记本第三方控制台 · Windows x64**
 

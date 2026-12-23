@@ -71,7 +71,7 @@ from qdeck_navigation import CommandPanel, Dock, Section, StatusLabel, ToolbarAc
 from qdeck_power import EnergySaverNotifications
 from qdeck_widgets import (
     GAP, GRID, PAGE_INSET, SECTION_GAP, UI_FONT, AnimatedMenu, BatteryIcon, ComboBox, CurvePlot,
-    LightingPreview, TemperatureTrend, Navigation, OverviewIcon, PeripheralControl, Plot, Switch, TraceSwatch,
+    PerformanceButton, LightingPreview, TemperatureTrend, Navigation, OverviewIcon, PeripheralControl, Plot, Switch, TraceSwatch,
     button, card, colors, custom_icon, fade_window, glyph_icon, label, motion_enabled,
     row, setting_row, style_card, stylesheet,
 )
@@ -494,7 +494,8 @@ class Window(QWidget):
         rail.addWidget(qdeck_art.Art("rail",142,True),1)
         rail.addStretch(1)
         rail.setStretch(1,4)
-        self.rail.setFixedWidth(56 if self.width()<1050 else 152)
+        self.rail_collapsed = self.width() < 1050
+        qdeck_art.set_rail(self)
         self.stack = QStackedWidget()
         self.builders = (self.overview_page, self.fan_page, self.peripherals_page, self.history_page,
                          self.settings_page, self.help_page)
@@ -522,9 +523,10 @@ class Window(QWidget):
                 painter.drawTiledPixmap(self.rect(),self.wall)
 
     def fold_rail(self):
-        self.rail.setFixedWidth(56 if self.rail.width()>76 else 152)
+        self.rail_collapsed = self.rail.width() > 76
+        self.rail.setFixedWidth(56 if self.rail_collapsed else 152)
         for tab in self.nav.buttons():
-            tab.setToolTip(tab.text() if self.rail.width()<76 else "")
+            tab.setToolTip(tab.text() if self.rail_collapsed else "")
 
     def commands(self):
         if self.quitting or QApplication.activeModalWidget():
@@ -719,11 +721,8 @@ class Window(QWidget):
         self.ec_button = button("EC 诊断", self.show_ec_diagnostics)
         self.ec_button.setIcon(glyph_icon("ec", self.theme_colors["accent"]))
         title.addWidget(self.ec_button)
-        main.addWidget(strip)
-        grid = QGridLayout()
-        grid.setSpacing(12)
-        for column in range(3):
-            grid.setColumnStretch(column, 1)
+        self.dashboard_cards = {"device": strip}
+        self.metric_headers = []
         self.trends = {}
         self.chip_values = {}
         for column, chip in enumerate(("CPU", "GPU")):
@@ -737,7 +736,7 @@ class Window(QWidget):
             line.addStretch()
             line.addWidget(detail)
             info=QVBoxLayout()
-            row(info, OverviewIcon(chip.lower(), self.palette_colors), label(chip, "section")).addWidget(secondary)
+            row(info, *self.metric_header(chip.lower(), chip)).addWidget(secondary)
             info.addLayout(line)
             head=QHBoxLayout()
             head.addLayout(info,1)
@@ -747,7 +746,7 @@ class Window(QWidget):
             self.trends[chip] = trend
             box.addWidget(trend, 1)
             self.chip_values[chip] = value, detail, secondary
-            grid.addWidget(item, 1, column)
+            self.dashboard_cards[chip.lower()] = item
         item, box = self.overview_card("内存与显存", "memory")
         box.addStretch(1)
         self.memory_track = QHBoxLayout()
@@ -761,7 +760,7 @@ class Window(QWidget):
         self.system_fan = label("", "section", numeric=True)
         self.system_fan.hide()
         box.addWidget(self.system_fan)
-        grid.addWidget(item, 1, 2)
+        self.dashboard_cards["memory"] = item
         performance, box = card()
         controls = QHBoxLayout()
         controls.setSpacing(GAP)
@@ -775,7 +774,8 @@ class Window(QWidget):
         controls.addWidget(self.performance_navigation, 3)
         self.performance_buttons = {}
         for key, name, *_ in qdeck_windows.PERF_MODES:
-            choice = button(name, lambda checked=False, key=key: self.apply_performance(key))
+            choice = PerformanceButton(name, key)
+            choice.clicked.connect(lambda checked=False, key=key: self.apply_performance(key))
             choice.setCheckable(True)
             choice.confirmed_only = True
             choice.setProperty("segment", True)
@@ -786,17 +786,25 @@ class Window(QWidget):
 
             self.cpu_pl1_test = CpuPl1TestPanel(self, read_only=self.options.dry_run or self.options.sim)
             box.addWidget(self.cpu_pl1_test)
-        grid.addWidget(performance, 2, 0, 1, 3)
+        self.dashboard_cards["performance"] = performance
         self.graphics_panel = self.graphics_settings()
-        grid.addWidget(self.graphics_panel, 3, 0, 1, 3)
-        grid.setRowStretch(1, 1)
-        main.addLayout(grid, 1)
+        self.dashboard_cards["graphics"] = self.graphics_panel
+        self.dashboard_box = main
+        qdeck_art.arrange(self)
         self.show_performance(self.current_performance())
         return page
 
+    def metric_header(self, key, title):
+        caption = label(title, "section")
+        icon = OverviewIcon(key, self.palette_colors)
+        icon.caption = caption
+        icon.refresh_header()
+        self.metric_headers.append(icon)
+        return icon, caption
+
     def overview_card(self, caption, icon):
         frame, box = card()
-        row(box, OverviewIcon(icon, self.palette_colors), label(caption, "section")).addWidget(qdeck_art.Art(icon,53))
+        row(box, *self.metric_header(icon, caption)).addWidget(qdeck_art.Art(icon,53))
         return frame, box
 
     def usage_meter(self, parent, name, kind, track=None):
@@ -2108,6 +2116,8 @@ class Window(QWidget):
     def set_motion(self, enabled):
         QApplication.instance().setProperty("qdeckMotion", enabled)
         self.cfg.set(enabled, "ui", "animations")
+        for choice in getattr(self, "performance_buttons", {}).values():
+            choice.refresh_face()
         self.navigation.set_effect(self.theme_style.get("motion", 0))
         if not enabled:
             self.navigation.reset_zoom()
@@ -2175,7 +2185,7 @@ class Window(QWidget):
         try:
             theme = load_theme(path)
         except (ValueError, RecursionError, OSError):
-            MessageDialog.warning(self, "无法导入", "请选择有效的 QDeck 主题（v1 ≤ 256 KiB，v2 ≤ 2 MiB）。")
+            MessageDialog.warning(self, "无法导入", "请选择有效的 QDeck 主题（v1 ≤ 256 KiB，v2/v3 ≤ 2 MiB）。")
             return
         items = library(self.cfg)
         name = theme["name"]

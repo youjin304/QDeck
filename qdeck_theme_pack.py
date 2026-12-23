@@ -39,7 +39,68 @@ def picture(value):
     return QPixmap.fromImage(QImage(raw, SIDE, SIDE, QImage.Format.Format_RGBA8888).copy())
 
 
+CARDS = dict(device="设备信息", cpu="CPU", gpu="GPU", memory="内存与显存",
+             performance="性能模式", graphics="显卡与内屏")
+METRICS = ("cpu", "gpu", "memory")
+FACES = dict(PowerSaving="办公 · 选中", Game="游戏 · 选中", HighPerformance="狂暴 · 选中",
+             switch_on="开关 · 开", switch_off="开关 · 关")
+
+
+def default_layout():
+    return dict(rows=[["device"], list(METRICS), ["performance"], ["graphics"]],
+                widths=dict.fromkeys(METRICS, 3), gap=12, switch=0, marker=0, faces={},
+                headers=dict.fromkeys(METRICS, 0), nav_icons=False, mode_icons=False)
+
+
+def check_layout(layout):
+    if not isinstance(layout, dict) or set(layout) != set(default_layout()):
+        raise ValueError("排版字段无效")
+    rows, widths = layout["rows"], layout["widths"]
+    if not isinstance(rows, list) or not 4 <= len(rows) <= 6:
+        raise ValueError("行数无效")
+    seen = []
+    for row in rows:
+        if not isinstance(row, list) or not 1 <= len(row) <= 3:
+            raise ValueError("列数无效")
+        if any(type(k) is not str or k not in (METRICS if len(row)>1 else CARDS) for k in row):
+            raise ValueError("非监控卡片必须独占一行")
+        seen.extend(row)
+    if sorted(seen) != sorted(CARDS):
+        raise ValueError("每张卡片必须且只能出现一次")
+    if not isinstance(widths, dict) or set(widths) != set(METRICS) or any(
+            type(n) is not int or not 2 <= n <= 5 for n in widths.values()):
+        raise ValueError("卡片宽度无效")
+    if any(type(layout[k]) is not bool for k in ("nav_icons", "mode_icons")):
+        raise ValueError("图标模式无效")
+    headers = layout["headers"]
+    if not isinstance(headers, dict) or set(headers) != set(METRICS) or any(
+            type(v) is not int or v not in range(6) for v in headers.values()):
+        raise ValueError("卡片标题无效")
+    faces = layout["faces"]
+    if not isinstance(faces, dict) or not set(faces) <= set(FACES):
+        raise ValueError("未知状态")
+    for slot, frames in faces.items():
+        limit = 1 if slot.startswith("switch") else 6
+        if not isinstance(frames, list) or not 1 <= len(frames) <= limit:
+            raise ValueError("状态图片帧数无效")
+        for frame in frames:
+            if not isinstance(frame, str) or len(frame) != ICON_SIZE**2 * 4 * 4 // 3:
+                raise ValueError("状态图片尺寸无效")
+            raw = base64.b64decode(frame, validate=True)
+            if len(raw) != ICON_SIZE**2 * 4 or not any(raw[3::4]):
+                raise ValueError("状态图片无效")
+    for key, low, high in (("gap", 4, 22), ("switch", 0, 2), ("marker", 0, 3)):
+        if type(layout[key]) is not int or not low <= layout[key] <= high:
+            raise ValueError("排版参数超出范围")
+
+
 def validate(data):
+    if isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 3:
+        common = dict(data, version=2)
+        check_layout(common.pop("layout", None))
+        validate(common)
+        return deepcopy(data)
+
     if isinstance(data, dict) and data.get("version") == 2 and type(data["version"]) is int:
         common = dict(data, version=1)
         layers = common.pop("layers", None)
