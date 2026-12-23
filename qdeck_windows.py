@@ -1070,39 +1070,75 @@ def list_refresh_rates(device=None, *, current_mode=None):
         return []
 
 
-def set_refresh_rate(hz: int, device=None, *, persist=True, resolution=None) -> tuple:
-    """切换刷新率。返回 (是否成功, 说明)。
+def desktop_mode(device):
+    mode = display_mode(device)
+    return (mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency) if mode else None
 
-    走 ChangeDisplaySettingsExW —— 纯显示 API，不碰 EC、不需要管理员。
-    驱动不接受就会返回非 0，我们如实报出来；15 秒内没确认会自动回滚
-    （避免切到一个黑屏的模式回不来）。
-    """
-    try:
-        u = ctypes.WinDLL("user32")
-        u.ChangeDisplaySettingsExW.argtypes = [
-            ctypes.c_wchar_p, ctypes.POINTER(DEVMODEW), ctypes.c_void_p,
-            wintypes.DWORD, ctypes.c_void_p]
-        u.ChangeDisplaySettingsExW.restype = ctypes.c_long
-        dm = display_mode(device)
+
+def _matching_mode(device, desired):
+    current = display_mode(device)
+    if current is None:
+        return None
+    for index in range(4096):
+        dm = display_mode(device, index)
         if dm is None:
-            return False, "读不到当前显示设置"
-        size = resolution or (dm.dmPelsWidth, dm.dmPelsHeight)
-        if hz not in display_choices(device, dm).get(size, ()):
-            return False, f"当前分辨率不支持 {hz}Hz"
-        dm.dmPelsWidth, dm.dmPelsHeight = size
-        dm.dmDisplayFrequency = int(hz)
-        dm.dmFields = DM_DISPLAYFREQUENCY | 0x00080000 | 0x00100000  # DM_PELSWIDTH | DM_PELSHEIGHT
-        rc = u.ChangeDisplaySettingsExW(device, ctypes.byref(dm), None, 2, None)  # CDS_TEST
-        if rc == DISP_CHANGE_SUCCESSFUL:
-            flags = CDS_UPDATEREGISTRY if persist else 0
-            rc = u.ChangeDisplaySettingsExW(device, ctypes.byref(dm), None, flags, None)
-        if rc != DISP_CHANGE_SUCCESSFUL:
-            return False, f"驱动拒绝了（返回码 {rc}）"
-        Log.write(f"[display] 刷新率切到 {hz}Hz")
-        return True, f"{hz}Hz"
-    except Exception:
-        Log.exception("set_refresh_rate")
-        return False, "调用失败，详见日志"
+            break
+        if ((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency) == desired
+                and dm.dmBitsPerPel == current.dmBitsPerPel
+                and dm.dmDisplayOrientation == current.dmDisplayOrientation
+                and dm.dmDisplayFlags == current.dmDisplayFlags):
+            return dm
+    return None
+
+
+def _apply_display(device, desired, fields, persist):
+    """Test an enumerated mode, then verify the actual desktop independently."""
+    try:
+        dm = _matching_mode(device, desired)
+        if dm is None:
+            return False, f"驱动未提供此显示模式 {desired}"
+        dm.dmFields = fields
+        change = ctypes.WinDLL("user32").ChangeDisplaySettingsExW
+        change.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(DEVMODEW), ctypes.c_void_p,
+                           wintypes.DWORD, ctypes.c_void_p]
+        change.restype = ctypes.c_long
+        for stage, flags in (("预检", 2), ("应用", CDS_UPDATEREGISTRY if persist else 0)):
+            rc = change(device, ctypes.byref(dm), None, flags, None)
+            if rc != DISP_CHANGE_SUCCESSFUL:
+                reason = {1: "需要重启", -1: "驱动失败", -2: "不支持该模式", -3: "无法保存设置",
+                          -4: "标志无效", -5: "参数无效", -6: "双屏模式不支持"}.get(rc, "未知错误")
+                return False, f"{stage}失败 {desired} · {reason} ({rc})"
+        for attempt in range(11):
+            actual = desktop_mode(device)
+            if actual == desired:
+                return True, f"{desired[0]} × {desired[1]} · {desired[2]} Hz"
+            if attempt < 10:
+                time.sleep(.05)
+        return False, f"显示模式未生效。请求 {desired}，实际 {actual}"
+    except Exception as error:
+        Log.exception("display mode")
+        return False, f"显示设置调用失败 · {error}"
+
+
+def set_resolution(size, device, *, persist=True, hz=None):
+    current = desktop_mode(device)
+    if not current:
+        return False, "读不到当前显示设置"
+    desired = (*size, current[2] if hz is None else hz)
+    fields = 0x00080000 | 0x00100000  # DM_PELSWIDTH | DM_PELSHEIGHT
+    # Keep the tested frequency when saving and when the size requires a new rate.
+    if persist or desired[2] != current[2]:
+        fields |= DM_DISPLAYFREQUENCY
+    return _apply_display(device, desired, fields, persist)
+
+
+def set_refresh_rate(hz: int, device=None, *, persist=True, resolution=None) -> tuple:
+    if resolution is not None:  # Compatibility with callers from the original 5.37.
+        return set_resolution(resolution, device, persist=persist, hz=hz)
+    current = desktop_mode(device)
+    if not current:
+        return False, "读不到当前显示设置"
+    return _apply_display(device, (*current[:2], int(hz)), DM_DISPLAYFREQUENCY, persist)
 
 
 def task_result_hint(res) -> str:

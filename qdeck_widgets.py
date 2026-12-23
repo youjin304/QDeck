@@ -967,10 +967,11 @@ class OverviewIcon(QWidget):
 
     def refresh_header(self):
         app = QApplication.instance()
-        mode = app.dashboard["headers"][self.name]
+        mode = app.dashboard["headers"].get(self.name, 0)
         entry = app.artwork.get(self.name)
         self.replacement = entry if mode % 3 == 1 else None
-        self.caption.setVisible(mode < 3)
+        if self.caption.parentWidget() is not None or mode >= 3:
+            self.caption.setVisible(mode < 3)
         self.setAccessibleName(self.caption.text())
         self.setToolTip(self.caption.text())
         size = min(42, max(24, entry[0]["size"])) if self.replacement else 24
@@ -1102,6 +1103,12 @@ class ComboBox(QComboBox):
         super().showPopup()
         popup = self.view().window()
         if popup is not self.window() and popup.isVisible():
+            area = self.screen().availableGeometry()
+            rect = popup.geometry()
+            rect.setSize(rect.size().boundedTo(area.size()))
+            rect.moveLeft(max(area.left(), min(rect.left(), area.right() - rect.width() + 1)))
+            rect.moveTop(max(area.top(), min(rect.top(), area.bottom() - rect.height() + 1)))
+            popup.setGeometry(rect)
             self.popup_window = popup
             if motion_enabled():
                 popup.setWindowOpacity(0.28)

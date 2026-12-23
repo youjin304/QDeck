@@ -37,7 +37,7 @@ class DisplayTests(unittest.TestCase):
             self.assertIn("60 Hz", monitors.currentText())
             panel.findChild(QComboBox, "displaySize").setCurrentIndex(1)
             hz = panel.findChild(QComboBox, "displayHz")
-            self.assertEqual((hz.count(), hz.currentData()), (1, 60))
+            self.assertEqual((hz.count(), hz.currentData()), (2, 165))
             targets.pop()
             panel.display_watch.changed()
             QTest.qWait(250)

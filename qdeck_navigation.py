@@ -1,7 +1,7 @@
 """Qt presentation of the shared desktop routes. This module has no device access."""
 from math import cos, hypot, pi, sin
 
-from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QAbstractButton, QBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -390,6 +390,7 @@ class Section(QWidget):
         self.slide.setDuration(DESKTOP["motion"]["sectionMs"])
         self.slide.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.slide.valueChanged.connect(self.apply_height)
+        self.slide.finished.connect(self.sync)
         self.apply_height(0)
 
     def apply_height(self, value):
@@ -402,6 +403,12 @@ class Section(QWidget):
         self.items.resize(self.clip.width(), self.items.sizeHint().height())
         if self.slide.state() != QVariantAnimation.State.Running:
             self.apply_height(self.items.height() if self.expanded else 0)
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest and hasattr(self, "slide"):
+            self.sync()
+        return result
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

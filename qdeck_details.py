@@ -7,7 +7,7 @@ from PySide6.QtCore import QEvent, QSignalBlocker, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QGridLayout, QHeaderView, QHBoxLayout,
-    QPlainTextEdit, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QPlainTextEdit, QScrollArea, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import qdeck_diagnostics
@@ -24,6 +24,15 @@ class AnchoredDialog(PanelDialog):
     def __init__(self, owner, title, width, height):
         super().__init__(owner, title)
         self.preferred_size = (width, height)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        content = QWidget()
+        self.content_layout = QVBoxLayout(content)
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+        self.scroll.setWidget(content)
+        self.scroll.viewport().setAutoFillBackground(False)
+        content.setAutoFillBackground(False)
+        self.body.addWidget(self.scroll)
         owner.installEventFilter(self)
 
     def showEvent(self, event):
@@ -53,8 +62,9 @@ class AnchoredDialog(PanelDialog):
         margins = self.windowHandle().frameMargins()
         preferred_width, preferred_height = self.preferred_size
         minimum = self.minimumSizeHint()
-        width = min(max(preferred_width, minimum.width()), area.width() - margins.left() - margins.right())
-        height = min(max(preferred_height, minimum.height(), self.sizeHint().height()),
+        content = self.scroll.widget().sizeHint()
+        width = min(max(preferred_width, minimum.width(), content.width() + 50), area.width() - margins.left() - margins.right())
+        height = min(max(preferred_height, minimum.height(), self.sizeHint().height(), content.height() + 100),
                      area.height() - margins.top() - margins.bottom())
         self.setFixedSize(width, height)
         frame = self.frameGeometry()
@@ -78,7 +88,7 @@ class DeviceDetails(AnchoredDialog):
         super().__init__(window, "设备详情", 680, 480)
         self.device_profile = window.device_profile
         self.manufacturer = qdeck_hardware.system_identity()[0]
-        layout = self.body
+        layout = self.content_layout
         hardware, info = window.overview_card("系统与固件", "model")
         fields = QGridLayout()
         fields.setHorizontalSpacing(SECTION_GAP)
@@ -213,7 +223,7 @@ class ECDiagnostics(AnchoredDialog):
     def __init__(self, window):
         super().__init__(window, "EC 诊断", 690, 440)
         self.window_owner = window
-        layout = self.body
+        layout = self.content_layout
         status, overview = window.overview_card("EC 状态", "ec")
         self.status = label("", "muted")
         self.status.setWordWrap(True)

@@ -1,6 +1,8 @@
 """Display settings backed by Windows display and color management."""
 
+import math
 import os
+import time
 from pathlib import Path
 
 import qdeck_i18n as lang
@@ -328,6 +330,66 @@ def graphics_settings(window):
     return frame
 
 
+class DisplayConfirmation(MessageDialog):
+    """A screen-relative confirmation with a deadline independent of timer ticks."""
+    def __init__(self, owner, device, old, new):
+        super().__init__(owner, "保留显示设置", self.summary(new),
+                         self.StandardButton.Yes | self.StandardButton.No)
+        self.device = device
+        self.previous = self.summary(old)
+        self.seconds = label("", "metric")
+        self.seconds.setObjectName("displayCountdown")
+        self.seconds.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.insertWidget(2, self.seconds)
+        self.body.insertWidget(3, label(lang.tr("恢复") + " → " + self.previous, "muted"))
+        lang.put(self.button(self.StandardButton.Yes), "保留")
+        lang.put(self.button(self.StandardButton.No), "恢复")
+        self.clock = QTimer(self, interval=100)
+        self.clock.timeout.connect(self.tick)
+        self.deadline = time.monotonic() + 15
+        self.last_second = None
+        self.tick()
+
+    @staticmethod
+    def summary(mode):
+        return f"{mode[0]} × {mode[1]} · {mode[2]} Hz"
+
+    def recenter(self):
+        screen = next((s for s in QApplication.screens() if s.name() == self.device),
+                      self.parentWidget().screen()) or QApplication.primaryScreen()
+        if screen:
+            area = screen.availableGeometry()
+            self.setMinimumWidth(min(365, area.width()))
+            self.setMaximumWidth(min(500, area.width()))
+            self.adjustSize()
+            rect = self.geometry()
+            rect.moveCenter(area.center())
+            if self.geometry() != rect:
+                self.setGeometry(rect)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.recenter()
+        self.clock.start()
+
+    def tick(self):
+        left = max(0, math.ceil(self.deadline - time.monotonic()))
+        if left != self.last_second:
+            self.seconds.setText(f"{left} s")
+            self.last_second = left
+        if not left:
+            self.reject()
+        elif self.isVisible():
+            self.recenter()
+
+    def done(self, result):
+        self.clock.stop()
+        if time.monotonic() >= self.deadline:
+            result = self.StandardButton.No.value
+        # Never delay rollback for a fade-out animation.
+        self.finish_close(result)
+
+
 def display_settings(window):
     frame, box = card("屏幕与颜色配置")
     form = QFormLayout()
@@ -351,8 +413,12 @@ def display_settings(window):
     profiles.view().setTextElideMode(Qt.TextElideMode.ElideRight)
 
     refresh = ActionButton("重新检测")
+    apply_size = ActionButton("应用")
+    apply_size.setObjectName("applyResolution")
+    apply_size.setAccessibleName("应用分辨率")
     apply_rate = ActionButton("应用")
-    apply_rate.setAccessibleName("应用分辨率和刷新率")
+    apply_rate.setObjectName("applyRefreshRate")
+    apply_rate.setAccessibleName("应用刷新率")
     apply_color = ActionButton("应用")
     apply_color.setAccessibleName("应用颜色配置")
     add = ActionButton("添加 ICC / ICM…")
@@ -369,7 +435,7 @@ def display_settings(window):
 
     form.addRow("显示器", field_actions(screens, refresh, fill=True))
     form.addRow("桌面模式", available)
-    form.addRow("分辨率", field_actions(sizes))
+    form.addRow("分辨率", field_actions(sizes, apply_size))
     form.addRow("可用刷新率", field_actions(rates, apply_rate))
     form.addRow("当前颜色配置", colors)
     form.addRow("颜色配置文件", field_actions(profiles, apply_color, fill=True))
@@ -393,23 +459,12 @@ def display_settings(window):
                 found.append((target, desktop, len(targets)>1))
         return sorted(found, key=lambda item: (item[0].device, item[0].identity))
 
-    def refill(*_):
-        previous = rates.currentData()
-        size = sizes.currentData()
-        with QSignalBlocker(rates):
-            rates.clear()
-            for rate in supported.get(size, []):
-                rates.addItem(f"{rate} Hz", rate)
-            idx = rates.findData(previous)
-            rates.setCurrentIndex(idx if idx >= 0 else rates.count()-1)
-        enable_apply()
-
     def enable_apply(*_):
         i = screens.currentIndex()
-        enabled = False
-        if i >= 0 and sizes.currentData() and rates.currentData():
-            enabled = (*sizes.currentData(), rates.currentData()) != entries[i][1]
-        apply_rate.setEnabled(enabled and not window.options.dry_run and not applying)
+        old = entries[i][1] if 0 <= i < len(entries) else ()
+        enabled = bool(old) and not window.options.dry_run and not applying
+        apply_size.setEnabled(enabled and bool(sizes.currentData()) and sizes.currentData() != old[:2])
+        apply_rate.setEnabled(enabled and bool(rates.currentData()) and rates.currentData() != old[2])
 
     def update_device(*_):
         nonlocal generation, supported
@@ -419,7 +474,7 @@ def display_settings(window):
         for field in (rates, sizes, profiles):
             with QSignalBlocker(field):
                 field.clear()
-        for control in (apply_rate, apply_color, add):
+        for control in (apply_size, apply_rate, apply_color, add):
             control.setEnabled(False)
         lang.put(colors, "—")
         colors.setToolTip("")
@@ -451,7 +506,8 @@ def display_settings(window):
             nonlocal supported
             if token != generation or screens.currentData() != device:
                 return
-            if not result:
+            if not result or not result[0]:
+                lang.put(available, "无法读取")
                 lang.put(colors, "请在 Windows 显示设置中查看")
                 return
             supported, profile = result
@@ -460,8 +516,11 @@ def display_settings(window):
                     sizes.addItem(f"{size[0]} × {size[1]}",size)
                 sizes.setCurrentIndex(next((j for j in range(sizes.count())
                                             if sizes.itemData(j)==(width,height)), -1))
-            refill()
-            rates.setCurrentIndex(rates.findData(hz))
+            with QSignalBlocker(rates):
+                for rate in supported.get((width, height), ()):
+                    rates.addItem(f"{rate} Hz", rate)
+                rates.setCurrentIndex(rates.findData(hz))
+            enable_apply()
             if profile is None:
                 lang.put(colors, "请在 Windows 显示设置中查看")
                 return
@@ -484,6 +543,8 @@ def display_settings(window):
         found = snapshot()
         if found is None:
             if entries:
+                lang.put(available, "无法读取")
+                apply_size.setEnabled(False)
                 apply_rate.setEnabled(False)
                 apply_color.setEnabled(False)
                 add.setEnabled(False)
@@ -507,66 +568,76 @@ def display_settings(window):
             screens.setCurrentIndex(selected if entries else -1)
         update_device()
 
-    def change_rate():
+    def apply_display(resize):
         nonlocal applying
-        if window.options.dry_run or not apply_rate.isEnabled():
+        control = apply_size if resize else apply_rate
+        if window.options.dry_run or applying or not control.isEnabled():
             return
-        i = screens.currentIndex()
-        target, old, shared = entries[i]
+        target, old, _ = entries[screens.currentIndex()]
         device = target.device
-        desired = (*sizes.currentData(), rates.currentData())
-        if snapshot() != entries:
-            detect()
-            return
+        if resize:
+            size = sizes.currentData()
+            options = supported.get(size, ())
+            if not options:
+                MessageDialog.warning(window, "分辨率", "驱动未提供此显示模式")
+                return
+            desired = (*size, min(options, key=lambda hz: abs(hz - old[2])))
+        else:
+            desired = (*old[:2], rates.currentData())
+
+        def same_target():
+            found = snapshot()
+            return found is not None and any(t.device == device and t.identity == target.identity
+                                             for t, _, _ in found)
 
         def apply(mode, persist):
-            return qdeck_windows.set_refresh_rate(mode[2], device, persist=persist, resolution=mode[:2])
+            if resize:
+                return qdeck_windows.set_resolution(mode[:2], device, persist=persist, hz=mode[2])
+            return qdeck_windows.set_refresh_rate(mode[2], device, persist=persist)
 
-        def summary(mode):
-            return f"{mode[0]} × {mode[1]} · {mode[2]} Hz"
-
-        applying = True
-        ok, message = apply(desired, False)
-        if not ok:
-            applying = False
-            MessageDialog.warning(window, "刷新率", message)
+        if not same_target() or qdeck_windows.desktop_mode(device) != old:
             detect()
+            MessageDialog.warning(window, "显示设置", "显示设备或模式已变化，请重新选择。")
             return
-        dialog = MessageDialog(window, "保留显示设置", "",
-                               MessageDialog.StandardButton.Yes | MessageDialog.StandardButton.No)
-        lang.put(dialog.button(MessageDialog.StandardButton.Yes), "保留")
-        lang.put(dialog.button(MessageDialog.StandardButton.No), "恢复")
-        timer = QTimer(dialog, interval=1000)
-        left = 15
-
-        def countdown():
-            nonlocal left
-            if left <= 0:
-                dialog.reject()
-                return
-            dialog.setText(f"{summary(desired)}\n{lang.tr('恢复')} · {left} s → {summary(old)}")
-            left -= 1
-
-        timer.timeout.connect(countdown)
-        countdown()
-        timer.start()
-        keep = False
+        applying = True
+        enable_apply()
+        saved = False
+        saving = False
+        dialog = None
+        errors = []
         try:
-            keep = dialog.exec() == MessageDialog.StandardButton.Yes
+            ok, message = apply(desired, False)
+            if not ok:
+                errors.append(message)
+            else:
+                dialog = DisplayConfirmation(window, device, old, desired)
+                if dialog.exec() == MessageDialog.StandardButton.Yes:
+                    if same_target() and qdeck_windows.desktop_mode(device) == desired:
+                        saving = True
+                        saved, message = apply(desired, True)
+                        if not saved:
+                            errors.append(message)
+                    else:
+                        errors.append("显示设备或模式已变化，未保存。")
+        except Exception as error:
+            errors.append(str(error))
         finally:
-            timer.stop()
-            current = snapshot()
-            if current is None:
-                keep = False
-            if current is None or any(t.device == device and t.identity == target.identity for t,_,_ in current):
-                ok, message = apply(desired if keep else old, keep)
-                if not ok and keep:
-                    apply(old, False)
-            applying = False
-            detect()
-        if not ok:
-            MessageDialog.warning(window, "保留显示设置", message)
-
+            if dialog is not None:
+                dialog.clock.stop()
+                dialog.deleteLater()
+            try:
+                if not saved:
+                    if not same_target():
+                        errors.append("无法确认原显示设备，请在 Windows 显示设置中检查。")
+                    elif saving or qdeck_windows.desktop_mode(device) != old:
+                        restored, message = apply(old, saving)
+                        if not restored:
+                            errors.append(lang.tr("恢复") + " · " + message)
+            finally:
+                applying = False
+                detect()
+        if errors:
+            MessageDialog.warning(window, "显示设置", "\n".join(errors))
 
     def change_profile():
         device, name = screens.currentData(), profiles.currentData()
@@ -595,10 +666,11 @@ def display_settings(window):
             profiles.setCurrentIndex(index)
 
     screens.currentIndexChanged.connect(update_device)
-    sizes.currentIndexChanged.connect(refill)
+    sizes.currentIndexChanged.connect(enable_apply)
     rates.currentIndexChanged.connect(enable_apply)
     refresh.clicked.connect(lambda: detect(True))
-    apply_rate.clicked.connect(change_rate)
+    apply_size.clicked.connect(lambda: apply_display(True))
+    apply_rate.clicked.connect(lambda: apply_display(False))
     apply_color.clicked.connect(change_profile)
     add.clicked.connect(import_profile)
     settings.clicked.connect(lambda: os.startfile("ms-settings:display"))
@@ -628,6 +700,6 @@ def display_settings(window):
     app.screenAdded.connect(frame.display_watch.changed)
     app.screenRemoved.connect(frame.display_watch.changed)
     app.primaryScreenChanged.connect(frame.display_watch.changed)
-    for control in (apply_rate,apply_color,add):
+    for control in (apply_size, apply_rate, apply_color, add):
         control.setEnabled(False)
     return frame

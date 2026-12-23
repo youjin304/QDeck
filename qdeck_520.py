@@ -274,6 +274,13 @@ class Window(QWidget):
         self.place_compact_window(self.geometry(), self.screen().availableGeometry())
         self.set_theme(self.cfg.get("ui", "color_mode", default="system"), persist=False)
         self.build()
+        self.screen_fit = QTimer(self, singleShot=True, interval=80)
+        self.screen_fit.timeout.connect(self.fit_work_area)
+        app = QApplication.instance()
+        for screen in app.screens():
+            self.watch_screen(screen)
+        app.screenAdded.connect(self.watch_screen)
+        app.screenRemoved.connect(self.schedule_fit)
         lang.translate_tree(self)
         self.energy_saver_changed.connect(self.set_energy_saver, Qt.ConnectionType.QueuedConnection)
         self.energy_notifications = EnergySaverNotifications(self.energy_saver_changed.emit)
@@ -331,6 +338,12 @@ class Window(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.window_geometry_timer.start()
+        if hasattr(self, "setting_rail"):
+            self.fit_setting_rail()
+
+    def fit_setting_rail(self):
+        usable = self.width() - (self.rail.width() + 14 if not self.rail.isHidden() else 0)
+        self.setting_rail.setFixedWidth(max(154, min(10 * PAGE_INSET, usable - 490)))
 
     def toggle_fullscreen(self):
         if self.restoring_compact:
@@ -346,6 +359,25 @@ class Window(QWidget):
             self.setMinimumSize(0, 0)
             self.showFullScreen()
         self.update_window_button()
+
+    def watch_screen(self, screen):
+        screen.availableGeometryChanged.connect(self.schedule_fit)
+        screen.geometryChanged.connect(self.schedule_fit)
+        screen.logicalDotsPerInchChanged.connect(self.schedule_fit)
+        self.schedule_fit()
+
+    def schedule_fit(self, *_):
+        self.screen_fit.start()
+
+    def fit_work_area(self):
+        if self.isFullScreen() or self.isMinimized() or self.restoring_compact:
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            self.place_compact_window(self.geometry(), screen.availableGeometry())
+        for dialog in (self.device_dialog, self.ec_dialog):
+            if dialog is not None and dialog.isVisible():
+                dialog.place_over_owner()
 
     def restore_compact_geometry(self):
         geometry = self.compact_geometry or self.geometry()
@@ -445,7 +477,12 @@ class Window(QWidget):
 
     def build(self):
         QApplication.instance().setProperty("qdeckMotion", self.cfg.get("ui", "animations", default=True))
-        outside = QVBoxLayout(self)
+        # Leave the window bounded by the work area even when a page needs more space.
+        viewport = QVBoxLayout(self)
+        viewport.setContentsMargins(0, 0, 0, 0)
+        self.shell, outside = scroll_page()
+        self.shell.setFrameShape(QFrame.Shape.NoFrame)
+        viewport.addWidget(self.shell)
         outside.setContentsMargins(12,10,14,9)
         work = QHBoxLayout()
         work.setSpacing(14)
@@ -540,8 +577,13 @@ class Window(QWidget):
 
     def set_nav_position(self, position, *, persist=True):
         left = position != "bottom"
-        if self.navigation.rail != left:
+        dest = self.rail_layout if left else self.bottom_layout
+        if self.navigation.rail != left or dest.indexOf(self.navigation) < 0:
             self.navigation.hide()
+            self.navigation.animation.stop()
+            self.rail_layout.removeWidget(self.navigation)
+            self.bottom_layout.removeWidget(self.navigation)
+            self.navigation.setParent(self.rail if left else self.bottom_dock)
             self.navigation.set_rail(left)
             if left:
                 self.rail_layout.insertWidget(0, self.navigation)
@@ -551,6 +593,12 @@ class Window(QWidget):
         self.rail.setVisible(left)
         self.collapse.setVisible(left)
         self.bottom_dock.setVisible(not left)
+        if hasattr(self, "setting_rail"):
+            self.fit_setting_rail()
+        self.navigation.show()
+        self.navigation.buttons.activate()
+        dest.activate()
+        QTimer.singleShot(0, self.navigation, self.navigation._sync_indicator)
         for tab in self.nav.buttons():
             tab.setToolTip(tab.accessibleDescription() or (tab.text() if left and self.rail.width() < 76 else ""))
         if persist:
@@ -559,6 +607,8 @@ class Window(QWidget):
     def fold_rail(self):
         self.rail_collapsed = self.rail.width() > 76
         self.rail.setFixedWidth(56 if self.rail_collapsed else 152)
+        if hasattr(self, "setting_rail"):
+            self.fit_setting_rail()
         for tab in self.nav.buttons():
             tab.setToolTip(tab.text() if self.rail_collapsed else "")
 
@@ -1789,6 +1839,10 @@ class Window(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self.apply_caption_theme()
+        if not getattr(self, "_watching_handle", False) and self.windowHandle():
+            self.windowHandle().screenChanged.connect(self.schedule_fit)
+            self._watching_handle = True
+        self.schedule_fit()
         if self.worker:
             self.worker.history_only = False
         if self.active_page is None:
@@ -1993,6 +2047,8 @@ class Window(QWidget):
         layout.addWidget(rail)
         layout.addWidget(scroll, 1)
         self.setting_nav = nav
+        self.setting_rail = rail
+        self.fit_setting_rail()
         self.setting_scroll = scroll
         self.select_setting(0)
         return page
@@ -2029,6 +2085,8 @@ class Window(QWidget):
         self.setting_panel = self.setting_pages[index]
         self.setting_panel.show()
         self.setting_scroll.verticalScrollBar().setValue(0)
+        self.setting_scroll.horizontalScrollBar().setValue(0)
+        QTimer.singleShot(0, tab, lambda: self.setting_rail.ensureWidgetVisible(tab, 0, 4))
 
     def display_settings(self):
         from qdeck_screen_panel import display_settings
@@ -2153,7 +2211,8 @@ class Window(QWidget):
         self.theme_library = ComboBox()
         self.theme_library._literal = True
         self.theme_library.setAccessibleName("我的主题")
-        self.theme_library.setMaximumWidth(195)
+        self.theme_library.setMaximumWidth(330)
+        self.theme_library.currentTextChanged.connect(self.theme_library.setToolTip)
         self.delete_theme_button = button("删除", self.delete_theme)
         self.theme_library.activated.connect(self.choose_theme)
         setting_row(box, "我的主题", self.theme_library, self.delete_theme_button,
