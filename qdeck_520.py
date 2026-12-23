@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-APP_VERSION = "5.36.9"
+APP_VERSION = "5.37"
 
 
 def arguments(argv):
@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QSpinBox, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
+import qdeck_art
 import qdeck_config
 import qdeck_cpu_pl1_test
 import qdeck_data
@@ -88,7 +89,7 @@ PAGE_IDS = dict(overview=OVERVIEW, fans=FANS, peripherals=PERIPHERALS,
 
 
 def themed_icon(key, color):
-    if key == "keyboard" or custom_icon(key):
+    if key in ("keyboard","model","ec") or custom_icon(key):
         return glyph_icon(key, color)
     path = Path(qdeck_data.resource_dir(), "data", "icons", "lucide", key + ".png")
     icon = QPixmap(str(path))
@@ -140,6 +141,8 @@ def scroll_page():
     layout.setContentsMargins(0, GRID, 0, GAP)
     layout.setSpacing(SECTION_GAP)
     scroll.setWidget(body)
+    scroll.viewport().setAutoFillBackground(False)
+    body.setAutoFillBackground(False)
     return scroll, layout
 
 
@@ -293,7 +296,7 @@ class Window(QWidget):
 
     def restore_window_layout(self):
         area = self.screen().availableGeometry()
-        self.resize(min(984, area.width() - 16), min(720, area.height() - 48))
+        self.resize(min(1120, area.width() - 16), min(670, area.height() - 48))
         if self.options.sim or self.options.benchmark:
             return
         saved = self.cfg.get("window", "qt_geometry", default="")
@@ -348,8 +351,8 @@ class Window(QWidget):
         else:
             margins = handle.frameMargins()
             left, top, right, bottom = margins.left(), margins.top(), margins.right(), margins.bottom()
-        width = min(984, area.width() - max(16, left + right))
-        height = min(720, area.height() - max(48, top + bottom))
+        width = min(1120, area.width() - max(16, left + right))
+        height = min(670, area.height() - max(48, top + bottom))
         self.setFixedSize(width, height)
         x = max(area.left() + left, min(geometry.x(), area.x() + area.width() - width - right))
         y = max(area.top() + top, min(geometry.y(), area.y() + area.height() - height - bottom))
@@ -433,8 +436,17 @@ class Window(QWidget):
 
     def build(self):
         QApplication.instance().setProperty("qdeckMotion", self.cfg.get("ui", "animations", default=True))
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 12, 18, GAP)
+        outside = QVBoxLayout(self)
+        outside.setContentsMargins(12,10,14,9)
+        work = QHBoxLayout()
+        work.setSpacing(14)
+        root = QVBoxLayout()
+        self.rail = QWidget()
+        self.rail.setFixedWidth(152)
+        rail = QVBoxLayout(self.rail)
+        rail.setContentsMargins(0,4,0,0)
+        work.addWidget(self.rail)
+        work.addLayout(root,1)
         root.setSpacing(8)
         toolbar = QFrame()
         toolbar.setProperty("surface", "heading")
@@ -442,6 +454,10 @@ class Window(QWidget):
         bar.setContentsMargins(2, 0, 0, 0)
         bar.setSpacing(GAP)
         self.brand = label("QDeck", "section")
+        self.collapse = button("☰", self.fold_rail)
+        self.collapse.setAccessibleName("折叠或展开导航")
+        self.collapse.setFixedWidth(46)
+        bar.addWidget(self.collapse)
         bar.addWidget(self.brand)
         self.feedback = StatusLabel()
         bar.addWidget(self.feedback, 1)
@@ -449,13 +465,14 @@ class Window(QWidget):
         self.ec_notice.setProperty("ecNotice", True)
         self.ec_notice.hide()
         bar.addWidget(self.ec_notice)
-        self.search = button("搜索功能     Ctrl K", self.commands)
+        self.search = button("搜索功能                        Ctrl K", self.commands)
         self.search.setProperty("search", True)
         self.search.setIcon(glyph_icon("search", self.theme_colors["muted"]))
         bar.addWidget(self.search)
+        bar.addStretch(1)
         QShortcut(QKeySequence("Ctrl+K"), self, self.commands).setAutoRepeat(False)
         self.nav = QButtonGroup(self)
-        self.navigation = Dock(self.palette_colors)
+        self.navigation = Dock(self.palette_colors,rail=True)
         self.navigation.set_effect(self.theme_style.get("motion", 0))
         self.navigation.zoom_enabled = self.cfg.get("ui", "dock_zoom", default=True)
         for entry in DESKTOP["pages"]:
@@ -471,7 +488,13 @@ class Window(QWidget):
         bar.addWidget(self.window_button)
         QShortcut(QKeySequence("F11"), self, self.toggle_fullscreen).setAutoRepeat(False)
         QShortcut(QKeySequence("Escape"), self, self.leave_fullscreen).setAutoRepeat(False)
-        root.addWidget(toolbar)
+        outside.addWidget(toolbar)
+        outside.addLayout(work,1)
+        rail.addWidget(self.navigation)
+        rail.addWidget(qdeck_art.Art("rail",142,True),1)
+        rail.addStretch(1)
+        rail.setStretch(1,4)
+        self.rail.setFixedWidth(56 if self.width()<1050 else 152)
         self.stack = QStackedWidget()
         self.builders = (self.overview_page, self.fan_page, self.peripherals_page, self.history_page,
                          self.settings_page, self.help_page)
@@ -483,12 +506,6 @@ class Window(QWidget):
         self.timestamp = StatusLabel()
         self.timestamp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         status_row.addWidget(self.status, 1)
-        shell = QFrame()
-        shell.setProperty("surface", "dock")
-        dock_box = QHBoxLayout(shell)
-        dock_box.setContentsMargins(6, 5, 6, 5)
-        dock_box.addWidget(self.navigation)
-        status_row.addWidget(shell)
         status_row.addWidget(self.timestamp, 1)
         root.addLayout(status_row)
         self.update_theme_button()
@@ -497,6 +514,17 @@ class Window(QWidget):
             self.goto(OVERVIEW)
         for tab in self.nav.buttons():
             self.update_nav_icon(tab)
+
+    def paintEvent(self,event):
+        with QPainter(self) as painter:
+            painter.fillRect(event.rect(),QColor(self.theme_colors["bg"]))
+            if self.wall is not None:
+                painter.drawTiledPixmap(self.rect(),self.wall)
+
+    def fold_rail(self):
+        self.rail.setFixedWidth(56 if self.rail.width()>76 else 152)
+        for tab in self.nav.buttons():
+            tab.setToolTip(tab.text() if self.rail.width()<76 else "")
 
     def commands(self):
         if self.quitting or QApplication.activeModalWidget():
@@ -601,6 +629,7 @@ class Window(QWidget):
                           (QPalette.ColorRole.HighlightedText, "on_accent")):
             q.setColor(role, QColor(palette[key]))
         app.setPalette(q)
+        qdeck_art.install(self,saved)
         QPixmapCache.clear()
         self.refresh_style()
         if not persist:
@@ -635,7 +664,10 @@ class Window(QWidget):
             for frame in self.findChildren(QFrame):
                 if frame.property("card") and frame.layout():
                     style_card(frame.layout(), density)
-        app.setStyleSheet(stylesheet(self.theme_colors, family, scale, self.theme_style))
+        app.setStyleSheet(stylesheet(self.theme_colors, family, scale, self.theme_style)+qdeck_art.extra_style(self))
+        for control in self.findChildren(QWidget):
+            if control.property("settingGlyph"):
+                control.setIcon(themed_icon(control.property("settingGlyph"), self.theme_colors["muted"]))
 
     def update_theme_button(self):
         icon = "sun" if self.effective_theme == "dark" else "moon"
@@ -704,8 +736,13 @@ class Window(QWidget):
             line.addWidget(value)
             line.addStretch()
             line.addWidget(detail)
-            row(box, OverviewIcon(chip.lower(), self.palette_colors), label(chip, "section")).addWidget(secondary)
-            box.addLayout(line)
+            info=QVBoxLayout()
+            row(info, OverviewIcon(chip.lower(), self.palette_colors), label(chip, "section")).addWidget(secondary)
+            info.addLayout(line)
+            head=QHBoxLayout()
+            head.addLayout(info,1)
+            head.addWidget(qdeck_art.Art(chip.lower(),64),0)
+            box.addLayout(head)
             trend = TemperatureTrend(chip, self.palette_colors, self.temp)
             self.trends[chip] = trend
             box.addWidget(trend, 1)
@@ -759,7 +796,7 @@ class Window(QWidget):
 
     def overview_card(self, caption, icon):
         frame, box = card()
-        row(box, OverviewIcon(icon, self.palette_colors), label(caption, "section"))
+        row(box, OverviewIcon(icon, self.palette_colors), label(caption, "section")).addWidget(qdeck_art.Art(icon,53))
         return frame, box
 
     def usage_meter(self, parent, name, kind, track=None):
@@ -833,6 +870,7 @@ class Window(QWidget):
         page, main = scroll_page()
         heading = QHBoxLayout()
         heading.addWidget(label("风扇控制", "title"))
+        heading.addWidget(qdeck_art.Art("fans",44))
         heading.addStretch()
         self.system_fan_reading = label("", "section", numeric=True)
         self.system_fan_reading.hide()
@@ -1196,6 +1234,7 @@ class Window(QWidget):
         page, main = scroll_page()
         header = QHBoxLayout()
         header.addWidget(label("历史监控", "title"))
+        header.addWidget(qdeck_art.Art("history",44))
         header.addStretch()
         header.addWidget(button("清空", self.clear_history))
         header.addWidget(button("导出 CSV", self.export_csv, primary=True))
@@ -1872,7 +1911,8 @@ class Window(QWidget):
         self.setting_content = QVBoxLayout()
         self.setting_content.setSpacing(SECTION_GAP)
         main.addLayout(self.setting_content)
-        main.addStretch()
+        main.addWidget(qdeck_art.Art("settings",190,True),1)
+        main.addStretch(0)
         self.setting_pages = {}
         self.setting_panel = None
         builders = dict(display=self.display_settings, theme=self.theme_settings, icon=self.icon_settings,
@@ -1895,6 +1935,11 @@ class Window(QWidget):
             self.setting_builders.append(builders[entry["id"]])
             tab = button(entry["label"], lambda checked=False, i=index: self.select_setting(i))
             tab.setProperty("side", True)
+            glyph = dict(display="model",theme="moon",icon="layout-dashboard",power="fan",
+                         sampling="ec",hotkeys="keyboard",startup="sun",data="chart-no-axes-combined",
+                         memory="settings",about="circle-question-mark").get(entry["id"],"settings")
+            tab.setProperty("settingGlyph",glyph)
+            tab.setIcon(themed_icon(glyph,self.theme_colors["muted"]))
             tab.setCheckable(True)
             nav.addButton(tab, index)
             section.items.buttons.addWidget(tab)
@@ -2130,7 +2175,7 @@ class Window(QWidget):
         try:
             theme = load_theme(path)
         except (ValueError, RecursionError, OSError):
-            MessageDialog.warning(self, "无法导入", "请选择有效的 QDeck 主题文件（版本 1，最大 256 KB）。")
+            MessageDialog.warning(self, "无法导入", "请选择有效的 QDeck 主题（v1 ≤ 256 KiB，v2 ≤ 2 MiB）。")
             return
         items = library(self.cfg)
         name = theme["name"]
@@ -2142,6 +2187,9 @@ class Window(QWidget):
             if issue:
                 warnings.append(title + "版" + issue + "。")
         if warnings and MessageDialog.question(self, "确认导入", "".join(warnings) + "继续导入？") != MessageDialog.StandardButton.Yes:
+            return
+        if name not in items and len(items)>=24:
+            MessageDialog.warning(self,"主题库已满","最多保存 24 套主题，请先移除不使用的主题。")
             return
         items[name] = theme
         self.cfg.set(list(items.values()), "ui", "themes", save=False)
@@ -3311,7 +3359,7 @@ class Window(QWidget):
 
     def help_page(self):
         page, main = scroll_page()
-        main.addWidget(label("使用说明", "title"))
+        row(main,label("使用说明", "title"),qdeck_art.Art("help",58))
         for title, description in (
             ("风扇调度", "「风扇 → 风扇调度」可切换只读监控和跟随曲线。支持情况以设备详情为准。"),
             ("曲线编辑", "在「风扇 → 自定义模式」拖动控制点。单击空白处添加，右键删除。"),

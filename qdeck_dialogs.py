@@ -55,6 +55,8 @@ class PanelDialog(DialogMotion, QDialog):
         self.body.setSpacing(SECTION_GAP)
         heading = QHBoxLayout()
         heading.setSpacing(GAP)
+        from qdeck_art import Art
+        heading.addWidget(Art("popup",36))
         heading.addWidget(label(title, "section"), 1)
         close = ActionButton("×")
         close.setProperty("quiet", True)

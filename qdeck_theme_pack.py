@@ -29,7 +29,37 @@ STYLES = {
 MODES = ("light", "dark")
 
 
+SLOTS = dict(rail="导航", cpu="处理器", gpu="显卡", memory="内存", fans="风扇", keyboard="键盘", history="历史", settings="设置水印", help="说明", popup="弹窗", tile="平铺纹理")
+SIDE = 160
+
+
+def picture(value):
+    from PySide6.QtGui import QImage, QPixmap
+    raw = base64.b64decode(value, validate=True)
+    return QPixmap.fromImage(QImage(raw, SIDE, SIDE, QImage.Format.Format_RGBA8888).copy())
+
+
 def validate(data):
+    if isinstance(data, dict) and data.get("version") == 2 and type(data["version"]) is int:
+        common = dict(data, version=1)
+        layers = common.pop("layers", None)
+        if not isinstance(layers, dict) or not set(layers) <= set(SLOTS):
+            raise ValueError("装饰位置无效")
+        validate(common)
+        for item in layers.values():
+            if not isinstance(item,dict) or set(item) != {"image","size","opacity","align"}:
+                raise ValueError("装饰字段错误")
+            for key,lo,hi in (("size",20,200),("opacity",1,100),("align",0,2)):
+                if type(item[key]) is not int or not lo <= item[key] <= hi:
+                    raise ValueError("装饰参数超出范围")
+            v=item["image"]
+            if not isinstance(v,str) or len(v)!=136536:
+                raise ValueError("装饰超出大小限制")
+            raw=base64.b64decode(v,validate=True)
+            if len(raw)!=SIDE*SIDE*4 or not any(raw[3::4]):
+                raise ValueError("装饰像素无效")
+        return deepcopy(data)
+
     if (not isinstance(data, dict) or set(data) != {"version", "name", "style", "icons", *MODES}
             or type(data["version"]) is not int or data["version"] != 1):
         raise ValueError("请选择 QDeck 主题文件（版本 1）")
@@ -60,10 +90,13 @@ def validate(data):
 
 def load_theme(path):
     with open(path, "rb") as stream:
-        raw = stream.read(262145)
-    if len(raw) > 262144:
-        raise ValueError("主题文件不能超过 256 KB")
-    return validate(json.loads(raw.decode("utf-8-sig")))
+        raw = stream.read(2097153)
+    if len(raw) > 2097152:
+        raise ValueError("主题文件不能超过 2 MiB")
+    data = json.loads(raw.decode("utf-8-sig"))
+    if len(raw)>262144 and isinstance(data,dict) and data.get("version")==1:
+        raise ValueError("旧版主题超过 256 KiB")
+    return validate(data)
 
 
 def library(cfg):

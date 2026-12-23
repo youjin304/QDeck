@@ -51,6 +51,8 @@ class KeyboardPanel(QObject):
         self.lock = button("禁用内置键盘", self.toggle_lock)
         self.clean = button("清洁 60 秒", self.toggle_clean)
         self.clean.setToolTip("暂停所有键盘的普通输入，鼠标可随时结束")
+        from qdeck_art import Art
+        line.addWidget(Art("keyboard",58))
         line.addWidget(self.summary, 1)
         line.addWidget(self.lock)
         line.addWidget(self.clean)

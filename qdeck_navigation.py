@@ -112,6 +112,7 @@ class Tile(QAbstractButton):
         self.badge = ""
 
     def sizeHint(self):
+        if self.dock.rail: return QSize(110,42)
         return QSize(DOCK["cell"], DOCK["peak"] + self.fontMetrics().height() + 11)
 
     def mouseMoveEvent(self, event):
@@ -141,6 +142,34 @@ class Tile(QAbstractButton):
     def paintEvent(self, event):
         colors = self.dock.palette_colors()
         active = self.isChecked()
+        if self.dock.rail:
+            with QPainter(self) as p:
+                p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+                p.setPen(Qt.PenStyle.NoPen)
+                if self.underMouse() and not active:
+                    p.setBrush(QColor(colors["soft"]))
+                    p.drawRoundedRect(self.rect(),8,8)
+                if active:
+                    p.setBrush(QColor(colors["accent"]))
+                    p.drawRoundedRect(1,10,4,22,2,2)
+                p.save()
+                if active and self.dock.effect and motion_enabled():
+                    wave=(1-cos(self.dock.phase*pi/32))/2
+                    if self.dock.effect==1:p.setOpacity(1-.38*wave)
+                    else:p.translate(0,-2*wave)
+                size=19+int(self.zoom*3)
+                self.icon().paint(p,14,(self.height()-size)//2,size,size)
+                p.restore()
+                p.setPen(QColor(colors["accent" if active else "text"]))
+                if self.width()>76:
+                    p.drawText(self.rect().adjusted(46,0,0,0),Qt.AlignmentFlag.AlignVCenter,self.text())
+                if self.badge:
+                    p.setPen(QColor(colors["warning"]))
+                    p.drawText(self.rect().adjusted(0,0,-5,0),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,self.badge)
+                if self.hasFocus():
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawRoundedRect(self.rect().adjusted(1,1,-1,-1),9,9)
+            return
         ink = colors["accent" if active else "muted"]
         size = DOCK["icon"] + (DOCK["peak"] - DOCK["icon"]) * self.zoom
         if self.isDown() and motion_enabled():
@@ -180,8 +209,12 @@ class Tile(QAbstractButton):
 
 
 class Dock(Navigation):
-    def __init__(self, palette_colors):
-        super().__init__()
+    def __init__(self, palette_colors, rail=False):
+        super().__init__(vertical=rail)
+        self.rail = rail
+        if rail:
+            self.indicator.setProperty("railSelection",False)
+            self.indicator.setProperty("navSelection",True)
         self.palette_colors = palette_colors
         self.setMouseTracking(True)
         self.effect = 0
