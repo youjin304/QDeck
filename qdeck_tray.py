@@ -73,6 +73,7 @@ def eligible(cfg):
     # These features need the full controller from the start.
     hotkeys = cfg.get("hotkeys", default={})
     return (cfg.get("control", "dry_run", default=True)
+            and not cfg.get("keyboard_auto", default="")
             and not cfg.get("keys", "block_on_start")
             and not (hotkeys.get("enabled", True) and any(hotkeys.get(name) for name, *_ in qdeck_windows.QT_HOTKEY_ACTIONS))
             and not cfg.get("perf_mode", "auto_fan"))

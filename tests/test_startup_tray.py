@@ -21,6 +21,9 @@ class StartupTrayTests(TestCase):
         self.assertTrue(tray.eligible(self.cfg))
         for group, key, value in (("control", "dry_run", False), ("keys", "block_on_start", True),
                                   ("hotkeys", "toggle_camera", "Ctrl+Alt+C"),
+                                  ("hotkeys", "toggle_touchpad", "Ctrl+Alt+T"),
+                                  ("hotkeys", "identify_keyboard", "Ctrl+Alt+K"),
+                                  ("hotkeys", "toggle_internal_keyboard", "Ctrl+Alt+I"),
                                   ("perf_mode", "auto_fan", True)):
             with self.subTest(key=key), patch.dict(self.cfg.data[group], {key: value}):
                 self.assertFalse(tray.eligible(self.cfg))

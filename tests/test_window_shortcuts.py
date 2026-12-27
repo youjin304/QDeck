@@ -110,6 +110,113 @@ class WindowShortcutTests(unittest.TestCase):
         Window.on_hotkey(window, "toggle_camera")
         window.toggle_camera.assert_called_once_with()
 
+    def test_peripheral_actions_share_settings_and_preserve_system_gesture(self):
+        from qdeck_windows import parse_hotkey
+        actions = [a for a, *_ in QT_HOTKEY_ACTIONS]
+        self.assertEqual(len(actions), len(set(actions)))
+        window = SimpleNamespace(peripheral_shortcut=Mock())
+        for action in ("toggle_touchpad", "identify_keyboard", "toggle_internal_keyboard"):
+            self.assertIn(action, actions)
+            Window.on_hotkey(window, action)
+            window.peripheral_shortcut.assert_called_with(action)
+        self.assertEqual(parse_hotkey("Win+Ctrl+F24"), (0, 0))
+        self.assertEqual(parse_hotkey("Ctrl+Alt+K"), parse_hotkey("Alt+Control+k"))
+
+    def test_shortcut_form_rejects_camera_conflict_and_saves_new_binding(self):
+        from PySide6.QtWidgets import QLineEdit, QPushButton
+        window = Window.__new__(Window)
+        QWidget.__init__(window)
+        window.options = SimpleNamespace(sim=True, benchmark=False)
+        window.cfg = Mock()
+        window.cfg.get.side_effect = lambda *keys, **kw: True if len(keys) == 2 else {"toggle_camera": "Ctrl+Alt+C"}
+        window.hotkeys = Mock(errors=[])
+        window.hotkeys.active_binds.return_value = {}
+        frame = Window.hotkey_settings(window)
+        editors = frame.findChildren(QLineEdit)
+        self.assertEqual(len(editors), len(QT_HOTKEY_ACTIONS))
+        fields = dict(zip((a for a, *_ in QT_HOTKEY_ACTIONS), editors))
+        self.assertEqual(fields["toggle_camera"].text(), "Ctrl+Alt+C")
+        self.assertFalse(fields["toggle_internal_keyboard"].text())
+        apply = next(b for b in frame.findChildren(QPushButton) if b.text() == "应用快捷键")
+        with patch("qdeck_520.MessageDialog.warning") as warning:
+            fields["toggle_touchpad"].setText("Alt+Ctrl+C")
+            apply.click()
+            warning.assert_called_once()
+            window.cfg.set.assert_not_called()
+            fields["toggle_touchpad"].setText("Ctrl+Alt+T")
+            apply.click()
+        values, group = window.cfg.set.call_args.args
+        self.assertEqual(group, "hotkeys")
+        self.assertEqual(values["toggle_touchpad"], "Ctrl+Alt+T")
+        self.assertEqual(values["toggle_camera"], "Ctrl+Alt+C")
+        window.hotkeys.apply.assert_not_called()
+        frame.deleteLater()
+        window.deleteLater()
+
+    def test_shortcuts_use_live_snapshot_and_never_replace_lock_with_verify(self):
+        from qdeck_520 import PERIPHERALS
+        import qdeck_sampling
+        window = Mock(quitting=False, shortcut_pending=False)
+        window.options = SimpleNamespace(sim=False, benchmark=False)
+        window.pages = {PERIPHERALS: Mock()}
+        panel = window.keyboard_panel
+        panel.phase = ""
+        panel.auto.isChecked.return_value = False
+        window.run_io.side_effect = lambda run, done, **kwargs: done(run())
+        with patch.object(qdeck_sampling, "_host") as host:
+            host.process.poll.return_value = None
+            def invoke(name, response):
+                window.hotkeys.active_binds.return_value = {name: "Ctrl+Alt+K"}
+                host.request.return_value = response
+                Window.peripheral_shortcut(window, name)
+                host.request.assert_called_with(f"shortcut {name} 75")
+            snap = "1 1 setup " + "A" * 64 + ":hid:SElE"
+            invoke("toggle_internal_keyboard", "unavailable " + snap)
+            panel.toggle_lock.assert_not_called()
+            panel.identify_keyboard.assert_not_called()
+            window.show_toast.assert_called_once()
+            invoke("identify_keyboard", "verify " + snap)
+            panel.identify_keyboard.assert_called_once()
+            armed = "arm " + snap.replace("setup", "qdeck")
+            panel.selected_mode.return_value = None
+            invoke("toggle_internal_keyboard", armed)
+            panel.toggle_lock.assert_not_called()
+            panel.selected_mode.return_value = "qdeck"
+            invoke("toggle_internal_keyboard", armed)
+            panel.toggle_lock.assert_called_once()
+            invoke("toggle_touchpad", "touchpad")
+            window.toggle_touchpad.assert_called_once()
+            panel.selected_mode.return_value = "filter"
+            invoke("toggle_internal_keyboard", armed.replace("qdeck", "filter"))
+            self.assertEqual(panel.toggle_lock.call_count, 2)
+            panel.phase = "locked"
+            panel.guard_mode = "filter"
+            host.request.reset_mock()
+            Window.peripheral_shortcut(window, "toggle_internal_keyboard")
+            panel.stop_guard.assert_called_once()
+            host.request.assert_not_called()
+
+    def test_shortcut_cancels_on_rebind_timeout_and_read_only_check(self):
+        import qdeck_sampling
+        window = Mock(quitting=False, shortcut_pending=False)
+        window.options = SimpleNamespace(sim=True, benchmark=False)
+        action = "identify_keyboard"
+        Window.peripheral_shortcut(window, action)
+        window.run_io.assert_not_called()
+        window.options.sim = False
+        window.hotkeys.active_binds.return_value = {action: "Ctrl+Alt+K"}
+        Window.peripheral_shortcut(window, action)
+        callback = window.run_io.call_args.args[1]
+        window.hotkeys.active_binds.return_value = {}
+        callback(("verify", None))
+        window.reveal.assert_not_called()
+        self.assertFalse(window.shortcut_pending)
+        with patch.object(qdeck_sampling, "_host") as host, patch.object(qdeck_sampling.time, "monotonic", side_effect=[1, 3]):
+            host.process.poll.return_value = None
+            host.request.return_value = "wait"
+            self.assertIsNone(qdeck_sampling.prepare_peripheral_shortcut(action, 75, 2))
+            host.request.assert_called_once()
+
     def test_legacy_minimize_shortcut_keeps_the_minimize_action(self):
         window = SimpleNamespace(cfg=Mock())
         window.cfg.get.return_value = {"minimize_tray": "Ctrl+Alt+M"}

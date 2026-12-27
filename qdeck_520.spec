@@ -50,6 +50,21 @@ lighting_assets = assets / "lighting"
 if lighting_assets.is_dir():
     resources.append((str(lighting_assets), "data/lighting"))
 
+if os.environ.get("QDECK_KEYBOARD_API"):
+    import hashlib
+    api = Path(os.environ["QDECK_KEYBOARD_API"]).resolve(strict=True)
+    sources = root / "native" / "KeyboardApi"
+    expected = re.search(r'LibraryHash="([0-9A-F]{64})"', (root / "native" / "KeyboardFilter.cs").read_text("utf-8"))[1]
+    if api.name != "QDeck.KeyboardApi.dll" or hashlib.sha256(api.read_bytes()).hexdigest().upper() != expected:
+        raise ValueError("Unexpected keyboard library")
+    resources.append((str(api), "data"))
+    resources.extend((str(sources / name), "licenses/Interception") for name in
+                     ("interception.c", "interception.h", "LGPL 3.0.txt", "COPYING", "NOTICE.txt"))
+
+if os.environ.get("QDECK_OFFLINE_TESTS"):
+    lab = Path(os.environ["QDECK_OFFLINE_TESTS"]).resolve(strict=True)
+    resources.extend((str(lab / item), "offline") for item in ("PolicyTest.dll", "GuardFixture.exe"))
+
 a = Analysis(
     [str(entry)], pathex=[str(root)], datas=resources,
     hiddenimports=["PIL.IcoImagePlugin", "PIL.JpegImagePlugin"],

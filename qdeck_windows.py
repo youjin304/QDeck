@@ -640,6 +640,10 @@ class KeyBlocker:
                 if msg in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
                     # Expire even if the UI timer is delayed or the window is hidden.
                     if self.clean_until and time.monotonic() < self.clean_until:
+                        # Releases may belong to keys held before cleaning began.
+                        # Forward them even if an overlapping shortcut is blocked.
+                        if msg in (WM_KEYUP, WM_SYSKEYUP):
+                            return ctypes.windll.user32.CallNextHookEx(None, nCode, wParam, lParam)
                         return 1
                     kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
                     # 按键诊断：只往 deque 里塞一个元组，不做任何运算/IO
@@ -774,6 +778,9 @@ QT_HOTKEY_ACTIONS = (
     *HOTKEY_ACTIONS,
     ("toggle_fullscreen", "切换全屏 / 小窗", ""),
     ("toggle_camera", "启用 / 禁用内置摄像头", "复用设备页的摄像头开关"),
+    ("toggle_touchpad", "启用 / 禁用触摸板", ""),
+    ("identify_keyboard", "识别外接键盘", ""),
+    ("toggle_internal_keyboard", "屏蔽 / 恢复内置键盘", "需要键盘过滤驱动和外接 F8 验证"),
 )
 
 
@@ -844,7 +851,9 @@ def parse_hotkey(text: str):
             mods |= implied
         else:
             return 0, 0
-    if not vk or not mods:
+    # Windows owns the touchpad gesture. Binding it would feed the
+    # synthetic gesture back to this hotkey instead of toggling the pad.
+    if not vk or not mods or (mods == (MOD_CONTROL | MOD_WIN) and vk == VK_F24):
         return 0, 0          # 必须"至少一个修饰键 + 一个普通键"
     return mods, vk
 

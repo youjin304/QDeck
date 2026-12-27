@@ -15,12 +15,16 @@ import sys
 import threading
 import time
 
-APP_VERSION = "5.37"
+APP_VERSION = "5.37.1"
 
 
 def arguments(argv):
     parser = argparse.ArgumentParser(description=f"QDeck {APP_VERSION}")
     parser.add_argument("--sim", action="store_true")
+    keyboard = parser.add_mutually_exclusive_group()
+    keyboard.add_argument("--keyboard", action="store_true", help="Open the keyboard controls")
+    keyboard.add_argument("--keyboard-demo", action="store_true")
+    keyboard.add_argument("--keyboard-check", action="store_true")
     parser.add_argument("--dry-run", "--dryrun", action="store_true")
     parser.add_argument("--no-elevate", action="store_true")
     parser.add_argument("--tray", "--startup", action="store_true")
@@ -28,7 +32,10 @@ def arguments(argv):
     parser.add_argument("--config", type=Path)
     parser.add_argument("--memory-report", type=Path)
     parser.add_argument("--cpu-pl1-worker", nargs=3, help=argparse.SUPPRESS)
-    return parser.parse_args(argv)
+    options = parser.parse_args(argv)
+    if options.keyboard_demo or options.keyboard_check:
+        options.sim = True
+    return options
 
 
 # Keep the Qt imports below the read-only tray entry point.
@@ -254,6 +261,7 @@ class Window(QWidget):
         self.tray = None
         self.notification = None
         self.touchpad_target = None
+        self.shortcut_pending = False
         self.camera_pending = False
         self.model = qdeck_hardware.system_model_name() or "机型未知"
         self.device_profile = qdeck_hardware.device_profile()
@@ -566,6 +574,11 @@ class Window(QWidget):
         self.update_window_button()
         if not self.options.tray:
             self.goto(OVERVIEW)
+        if (not self.options.sim and not self.options.dry_run and
+                bool(self.cfg.get("keyboard_auto", default=""))):
+            self.pages[PERIPHERALS] = self.builders[PERIPHERALS]()
+            self.stack.addWidget(self.pages[PERIPHERALS])
+            lang.translate_tree(self.pages[PERIPHERALS])
         for tab in self.nav.buttons():
             self.update_nav_icon(tab)
 
@@ -1903,6 +1916,58 @@ class Window(QWidget):
             self.toggle_keyblock()
         elif name == "toggle_camera":
             self.toggle_camera()
+        elif name in ("toggle_touchpad", "identify_keyboard", "toggle_internal_keyboard"):
+            self.peripheral_shortcut(name)
+
+    def peripheral_shortcut(self, name):
+        if self.quitting or self.options.sim or self.options.benchmark:
+            return
+        panel = getattr(self, "keyboard_panel", None)
+        if name == "toggle_internal_keyboard" and panel and panel.guard_mode in ("qdeck", "filter", "auto") and panel.phase in (
+                "starting", "waiting", "locked", "standby", "pending"):
+            # Recovery must not depend on the sampler or a connected receiver.
+            panel.stop_guard()
+            return
+        if self.shortcut_pending:
+            return
+        binding = self.hotkeys.active_binds().get(name)
+        _, key = qdeck_windows.parse_hotkey(binding)
+        if not key:
+            return
+        self.shortcut_pending = True
+        deadline = time.monotonic() + 2
+
+        def complete(result):
+            self.shortcut_pending = False
+            if self.quitting or binding != self.hotkeys.active_binds().get(name):
+                return
+            if not result or time.monotonic() >= deadline:
+                self.show_toast("快捷键未执行，请松开按键后重试")
+                return
+            command, devices = result
+            if name == "toggle_touchpad":
+                if command == "touchpad":
+                    self.toggle_touchpad()
+                else:
+                    self.show_toast("无法切换触摸板", icon="touchpad")
+                return
+            self.reveal()
+            self.goto(PERIPHERALS)
+            panel = self.keyboard_panel
+            self.pages[PERIPHERALS].ensureWidgetVisible(panel.target, 0, 120)
+            if panel.phase or panel.auto.isChecked():
+                return
+            panel.notice = ""
+            panel.update_devices(devices)
+            if name == "identify_keyboard" and command == "verify" and panel.identify.isEnabled():
+                panel.identify_keyboard()
+            elif name == "toggle_internal_keyboard" and command == "arm" and panel.selected_mode() in ("qdeck", "filter"):
+                panel.toggle_lock()
+            else:
+                self.show_toast(panel.hint.text())
+
+        self.run_io(lambda: qdeck_sampling.prepare_peripheral_shortcut(name, key, deadline),
+                    complete, failure_result=None)
 
     def closeEvent(self, event):
         if self.exit_allowed:
@@ -2885,8 +2950,16 @@ class Window(QWidget):
     def peripherals_page(self):
         page, layout = scroll_page()
         layout.setSpacing(12)
-        layout.addWidget(label("外设", "title"))
-        preview_lighting = self.options.sim and not self.options.benchmark
+        def open_shortcuts():
+            self.goto(SETTINGS)
+            self.select_setting(self.setting_ids["hotkeys"])
+
+        heading = QHBoxLayout()
+        heading.addWidget(label("外设", "title"), 1)
+        if not getattr(self.options, "keyboard_check", False):
+            heading.addWidget(button("全局快捷键", open_shortcuts))
+        layout.addLayout(heading)
+        preview_lighting = self.options.sim and not self.options.benchmark and not getattr(self.options, "keyboard_demo", False) and not getattr(self.options, "keyboard_check", False)
         if preview_lighting:
             layout.addWidget(self.light_preview_settings())
         frame, devices = card("输入与摄像头")
@@ -2919,6 +2992,8 @@ class Window(QWidget):
         from qdeck_keyboard import KeyboardPanel
         frame, box = card("键盘管理")
         self.keyboard_panel = KeyboardPanel(self, box)
+        if self.keyboard_panel.check:
+            return frame
         fields = QGridLayout()
         fields.setHorizontalSpacing(SECTION_GAP)
         fields.setVerticalSpacing(GAP)
@@ -3085,8 +3160,10 @@ class Window(QWidget):
         form = QFormLayout()
         editors = {}
         bindings = self.hotkey_values()
-        for action, caption, _ in qdeck_windows.QT_HOTKEY_ACTIONS:
+        for action, caption, hint in qdeck_windows.QT_HOTKEY_ACTIONS:
             editor = QLineEdit(bindings.get(action, ""))
+            if hint:
+                editor.setToolTip(lang.tr(hint))
             editor.setReadOnly(True)
             editor.setAccessibleName(caption)
             editor.setPlaceholderText("未设置")
@@ -3597,6 +3674,15 @@ def main(argv=None, startup=None):
         window.minimize_to_tray()
         if action == "menu":
             QTimer.singleShot(0, window, lambda: window.tray.contextMenu().popup(QCursor.pos()))
+    if options.keyboard or options.keyboard_demo or options.keyboard_check:
+        window.goto(PERIPHERALS)
+        def show_keyboard():
+            widget = window.keyboard_panel.target
+            while widget and not isinstance(widget, QScrollArea):
+                widget = widget.parentWidget()
+            if widget:
+                widget.ensureWidgetVisible(window.keyboard_panel.auto if options.keyboard_demo else window.keyboard_panel.target, 0, 155)
+        QTimer.singleShot(400, window, show_keyboard)
     if options.memory_report:
         benchmark(window, options.memory_report)
     app.aboutToQuit.connect(stopped.set)

@@ -101,6 +101,21 @@ class DisplayTransactions(unittest.TestCase):
             self.assertFalse(dialog.isVisible())
             self.assertNotEqual(dialog.result(), MessageDialog.StandardButton.Yes.value)
 
+    def test_keep_click_checks_deadline_before_next_timer_tick(self):
+        buttons = MessageDialog.StandardButton
+        for elapsed, expected in ((14.999, buttons.Yes), (15, buttons.No), (15.001, buttons.No)):
+            with self.subTest(elapsed=elapsed), patch("qdeck_screen_panel.time.monotonic", return_value=100) as now:
+                dialog = DisplayConfirmation(self.owner, "test", (2560, 1440, 165), (1920, 1080, 165))
+                dialog.show()
+                now.return_value = 114.9
+                dialog.tick()
+                self.assertEqual(dialog.seconds.text(), "1 s")
+                now.return_value = 100 + elapsed
+                dialog.button(buttons.Yes).click()
+                self.assertEqual(dialog.result(), expected.value)
+                self.assertFalse(dialog.clock.isActive())
+                self.assertFalse(dialog.isVisible())
+
     def test_readback_mismatch_is_not_success(self):
         with patch.object(win, "_matching_mode", return_value=win.DEVMODEW()), \
              patch.object(win.ctypes, "WinDLL") as user32, patch.object(win.time, "sleep"):

@@ -150,6 +150,12 @@ namespace QDeck.Sampling
             return "unknown";
         }
 
+        private static string KeyboardSnapshot()
+        {
+            var boards = Keyboards.Scan();
+            return (LabSession.Summary(boards) + " " + Keyboards.ExternalNames(boards)).TrimEnd();
+        }
+
         private string Execute(string[] args)
         {
             switch (args[0])
@@ -168,7 +174,10 @@ namespace QDeck.Sampling
                     loop.Schedule(Math.Max(minimum, int.Parse(args[1])));
                     return "";
                 case "keyboards":
-                    return simulated ? "1 1 yes" : Keyboards.Summary(Keyboards.Scan());
+                    return simulated ? "1 1 yes" : KeyboardSnapshot();
+                case "shortcut":
+                    if (simulated || args.Length != 3) return "unavailable";
+                    return PeripheralShortcuts.Prepare(args[1], int.Parse(args[2]), KeyboardSnapshot);
                 case "touchpad":
                     return simulated ? "off" : TouchpadState();
                 case "simulate":

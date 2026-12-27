@@ -1,0 +1,11 @@
+Interception user library by Francisco Lopes (oblitum), LGPL version 3.
+https://github.com/oblitum/Interception/tree/v1.0.1/library
+QDeck changes, 2026-12-27: open keyboard handles only and skip unopened
+handles on close. No Interception kernel driver is included here.
+The complete modified library sources are interception.c and interception.h.
+See LGPL 3.0.txt and COPYING. You may modify and reverse engineer the library
+for debugging your changes. The application checks a reviewed DLL hash.
+To relink a local build, update LibraryHash in native/KeyboardFilter.cs,
+set QDECK_KEYBOARD_API to the new DLL path and rebuild QDeck from source.
+Build with MSVC x64 14.44.35207, SDK 10.0.28000.0 from this directory:
+cl /nologo /LD /MT /O2 /GS /guard:cf /DINTERCEPTION_EXPORT /D_CRT_SECURE_NO_WARNINGS interception.c /link /NODEFAULTLIB:OLDNAMES.lib /Brepro /dynamicbase /nxcompat /guard:cf /out:QDeck.KeyboardApi.dll kernel32.lib

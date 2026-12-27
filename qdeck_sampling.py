@@ -9,6 +9,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 
 
 @dataclass
@@ -177,14 +178,49 @@ def sampler(profile=None):
         return _host
 
 
+class KeyboardNames(dict):
+    def __init__(self):
+        super().__init__()
+        self.kinds = {}
+
+
+def parse_keyboards(response):
+    inside, outside, ready, *entries = response.split()
+    mode = ready if ready in ("filter", "setup", "qdeck") else None if ready == "unsupported" else ready == "yes"
+    result = int(inside), int(outside), mode
+    if not entries:
+        return result
+    names = KeyboardNames()
+    for entry in entries:
+        token, encoded = entry.split(":", 1)
+        if len(token) != 64 or not all(c in "0123456789ABCDEF" for c in token) or token in names:
+            return None
+        if ":" in encoded:
+            kind, encoded = encoded.split(":", 1)
+            if kind not in ("mixed", "hid", "bt"):
+                return None
+            names.kinds[token] = kind
+        name = base64.b64decode(encoded, validate=True).decode("utf8")
+        names[token] = " ".join(name.split())[:80] or "HID"
+    return (*result, names) if len(names) == int(outside) else None
+
+
+def prepare_peripheral_shortcut(action, key, deadline):
+    host = _host
+    while host is not None and host.process.poll() is None and time.monotonic() < deadline:
+        result = host.request(f"shortcut {action} {key}")
+        if result != "wait":
+            command, _, snapshot = result.partition(" ")
+            return command, parse_keyboards(snapshot) if snapshot else None
+        time.sleep(0.04)
+    return None
+
+
 def keyboard_groups():
     host = _host
     if host is not None and host.process.poll() is None:
         try:
-            inside, outside, ready = host.request("keyboards").split()
-            if ready == "filter":
-                return int(inside), int(outside), "filter"
-            return int(inside), int(outside), None if ready == "unsupported" else ready == "yes"
+            return parse_keyboards(host.request("keyboards"))
         except (OSError, ValueError):
             pass
     return None

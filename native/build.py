@@ -36,18 +36,25 @@ def build_mux(output_dir, *, force=False):
                     [Path(__file__).resolve().with_name("DisplayMux.cs")], references, force)
 
 
+def keyboard_session_sources():
+    folder = Path(__file__).resolve().parents[1] / "driver/QDeckKeyboard"
+    return [folder / "LabSession.cs", folder / "ExternalWatch.cs", folder / "KeyboardUsage.cs"]
+
+
 def build_keyboard_guard(output_dir, *, force=False):
     native = Path(__file__).resolve().parent
     return _compile(Path(output_dir) / "QDeck.Keyboard.exe",
-                    [native / "Keyboards.cs", native / "KeyboardLease.cs", native / "KeyboardFilter.cs", native / "KeyboardGuard.cs"],
+                    [native / "Keyboards.cs", native / "KeyboardLease.cs", native / "KeyboardFilter.cs", native / "KeyboardGuard.cs", native / "GuardSupervisor.cs", native / "F8Probe.cs", native / "F8Confirmation.cs",
+                     *keyboard_session_sources()],
                     ["System.Windows.Forms.dll"], force, kind="winexe")
 
 
 def build_sampling(output_dir, *, force=False):
     native = Path(__file__).resolve().parent
     sources = [native / name for name in ("Sampling.cs", "CpuMetrics.cs", "GpuMetrics.cs", "HardwareMonitor.cs", "Chipset.cs",
-                                          "SamplingHost.cs", "Keyboards.cs", "KeyboardFilter.cs", "StartupTray.cs", "FirmwareReader.cs",
+                                          "SamplingHost.cs", "PeripheralShortcuts.cs", "Keyboards.cs", "KeyboardFilter.cs", "StartupTray.cs", "FirmwareReader.cs",
                                           "DisplaySwitch.cs", "WindowsDisplayIo.cs")]
+    sources.extend(keyboard_session_sources())
     references = ["System.Management.dll", native.parent / "data/LibreHardwareMonitorLib.dll"]
     # The parent supplies both pipes. Do not allocate a Windows console for them.
     target = Path(output_dir) / "QDeck.Sampling.exe"

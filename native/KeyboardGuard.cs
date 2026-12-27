@@ -26,31 +26,33 @@ namespace QDeck.Sampling
         private static extern uint GetRawInputDeviceInfoW(IntPtr device,uint command,StringBuilder buffer,ref uint size);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr handle,out uint pid);
-        [DllImport("cfgmgr32.dll")] private static extern int CM_Disable_DevNode(uint node,uint flags);
-        [DllImport("cfgmgr32.dll")] private static extern int CM_Enable_DevNode(uint node,uint flags);
 
-        private readonly KeyboardLease lease = new KeyboardLease();
         private readonly Stopwatch elapsed = Stopwatch.StartNew();
         private Process parent;
         private volatile bool stop;
+        private string selected;
+        private readonly F8Confirmation confirmation = new F8Confirmation();
+        private bool active, useFilter, verifyOnly, automatic;
         private string candidate;
-        private bool active, useFilter;
+        private IntPtr source, ignoredSource;
+        private long ignoreUntil;
+        private long lastInput=-1;
+        private long lastAck;
+        private bool pendingInput, topologyChanged;
+        [DllImport("kernel32.dll")] private static extern long GetTickCount64();
         private KeyboardFilter filter;
+        private F8Probe probe;
+        private LabSession lab;
+        private LabSession filterWatch;
+        private LabSession Heartbeat { get { return lab ?? filterWatch; } }
         private string verified;
-        private long nextCheck;
+        private long nextCheck, proofDeadline;
         private string reason = "cancelled";
 
         private static int State(string id)
         {
             uint node;
             return Keyboards.CM_Locate_DevNodeW(out node,id,0)==0 ? Keyboards.State(node) : -1;
-        }
-
-        private static bool Change(string id, bool enable)
-        {
-            uint node;
-            if (Keyboards.CM_Locate_DevNodeW(out node,id,0)!=0) return false;
-            return enable ? CM_Enable_DevNode(node,0)==0 : CM_Disable_DevNode(node,0)==0;
         }
 
         private bool Foreground()
@@ -62,33 +64,143 @@ namespace QDeck.Sampling
 
         private void Listen(bool on)
         {
-            var device = new InputDevice { Page=1, Usage=6, Flags=on ? 0x100u : 1u,
+            var device = new InputDevice { Page=1, Usage=6, Flags=on ? (automatic ? 0x2100u : 0x100u) : 1u,
                 Target=on ? Handle : IntPtr.Zero };
             if (!RegisterRawInputDevices(new[] {device},1,Marshal.SizeOf(device)) && on)
                 throw new InvalidOperationException();
         }
 
+        private static string SourceId(IntPtr device)
+        {
+            if (device==IntPtr.Zero) return null;
+            uint count=1024;
+            var path=new StringBuilder((int)count);
+            if (GetRawInputDeviceInfoW(device,0x20000007,path,ref count)==UInt32.MaxValue) return null;
+            string name=path.ToString().ToUpperInvariant();
+            int end=name.LastIndexOf("#{",StringComparison.Ordinal);
+            return end>4 ? name.Substring(4,end-4).Replace('#','\\') : null;
+        }
+
+        // In automatic mode only read RID_HEADER. No scan code or key value
+        // is needed to detect activity on the previously paired interface.
+        private void Activity(IntPtr input)
+        {
+            RawKey header;
+            uint size=(uint)(8+2*IntPtr.Size);
+            if (GetRawInputData(input,0x10000005,out header,ref size,size)!=size ||
+                header.Type!=1 || header.Device==IntPtr.Zero) return;
+            if (active) {
+                if (header.Device==source && !filterWatch.ConnectionLost && BoardFilter.Recent(GetTickCount64(),lastInput)) lastInput=GetTickCount64();
+                return;
+            }
+            if (candidate!=null || (ignoredSource==header.Device && GetTickCount64()<ignoreUntil)) return;
+            candidate=SourceId(header.Device);
+            source=header.Device;
+            lastInput=GetTickCount64();
+        }
+
+        private bool Standby()
+        {
+            if (filter!=null) {
+                filter.Dispose();
+                if (!filter.ClearObserved) {
+                    reason="unconfirmed";
+                    Application.ExitThread();
+                    return false;
+                }
+                filter=null;
+            }
+            topologyChanged=false;
+            ignoredSource=IntPtr.Zero;
+            filterWatch.Unbind();
+            active=pendingInput=false;
+            verified=candidate=null;
+            source=IntPtr.Zero;
+            lastInput=-1;
+            nextCheck=0;
+            reason="cancelled";
+            Report("standby");
+            return true;
+        }
+
+        private void TryLinked()
+        {
+            if (topologyChanged) { Standby(); return; }
+            if (elapsed.ElapsedMilliseconds-lastAck>=400) {
+                lastAck=elapsed.ElapsedMilliseconds;
+                Report("renewed");
+            }
+            if (candidate==null || !filterWatch.Alive()) return;
+            string id=candidate;
+            candidate=null;
+            if (!LabSession.Fresh(GetTickCount64(),lastInput)) return;
+            var nodes=Keyboards.Scan();
+            if (!Keyboards.Accepts(nodes,id,selected) || !BoardFilter.Matches(nodes)) {
+                ignoredSource=source;
+                ignoreUntil=GetTickCount64()+3000;
+                return;
+            }
+            filterWatch.WatchExternal(nodes);
+            verified=id;
+            if (!filterWatch.BindExternal(nodes,id) || !FilterReady()) { Standby(); return; }
+            if (filter==null) filter=new KeyboardFilter();
+            Report("arming");
+            if (!filter.Start(nodes,FilterReady,id) || !FilterReady()) {
+                reason=filter.Failure ?? "filter_verify";
+                Application.ExitThread();
+                return;
+            }
+            active=true;
+            reason="restored";
+            pendingInput=filter.AwaitingInput;
+            Report(pendingInput ? "pending" : "locked");
+        }
+
         protected override void WndProc(ref Message message)
         {
-            // Only F8 is used to prove which external keyboard is responding.
-            if (message.Msg==0xff && !active && !stop)
+            // Paired sessions use source-only headers. Manual proof remains foreground F8.
+            if (automatic && !stop && message.Msg==0xff) Activity(message.LParam);
+            else if (automatic && message.Msg==0xfe) {
+                // End any old mapping before accepting another keyboard report.
+                topologyChanged=active || filter!=null;
+                ignoredSource=IntPtr.Zero;
+                source=IntPtr.Zero;
+                candidate=null;
+                lastInput=-1;
+            }
+            else if (message.Msg==0xff && !active && !stop)
             {
                 RawKey key;
                 uint size=(uint)Marshal.SizeOf(typeof(RawKey));
                 if (GetRawInputData(message.LParam,0x10000003,out key,ref size,(uint)(8+2*IntPtr.Size))==size &&
-                    key.Type==1 && key.Key==0x77 && key.Message==0x100 && Foreground())
+                    key.Type==1 && key.Key==0x77)
                 {
-                    uint count=1024;
-                    var path=new StringBuilder((int)count);
-                    if (GetRawInputDeviceInfoW(key.Device,0x20000007,path,ref count)!=UInt32.MaxValue)
-                    {
-                        string name=path.ToString().ToUpperInvariant();
-                        int end=name.LastIndexOf("#{",StringComparison.Ordinal);
-                        if (end>4) candidate=name.Substring(4,end-4).Replace('#','\\');
+                    bool down=key.Message==0x100 || key.Message==0x104;
+                    bool normal=key.Message==0x100 || key.Message==0x101;
+                    bool focused=Foreground();
+                    string id=focused && normal ? SourceId(key.Device) : null;
+                    if (probe!=null) {
+                        if (id!=null) probe.Raw(id,down);
+                    } else {
+                        confirmation.Observe(id,key.Device,down,focused && normal && !F8Confirmation.Modified(),
+                                             elapsed.ElapsedMilliseconds);
                     }
                 }
             }
             base.WndProc(ref message);
+        }
+
+        private bool ReadyToConfirm()
+        {
+            return !stop && !parent.HasExited && elapsed.ElapsedMilliseconds<20000 &&
+                   Foreground() && !F8Confirmation.F8Down() && !F8Confirmation.Modified();
+        }
+
+        private bool FilterReady()
+        {
+            return (automatic ? !stop && !parent.HasExited && LabSession.Fresh(GetTickCount64(),lastInput)
+                              : ReadyToConfirm()) && !filterWatch.ConnectionLost &&
+                filterWatch.Alive() && State(verified)==1;
         }
 
         private void Poll(object sender,EventArgs args)
@@ -96,43 +208,125 @@ namespace QDeck.Sampling
             try
             {
                 if (stop || parent.HasExited) { Application.ExitThread(); return; }
+                if (probe!=null) {
+                    if (elapsed.ElapsedMilliseconds>=nextCheck) {
+                        nextCheck=elapsed.ElapsedMilliseconds+500;
+                        Report("stats:"+probe.Stats.Summary());
+                    }
+                    if (!Foreground() || elapsed.ElapsedMilliseconds>=20000) {
+                        reason="compared";
+                        Application.ExitThread();
+                    }
+                    return;
+                }
+                if (automatic && !active) { TryLinked(); return; }
                 if (active)
                 {
+                    if (lab!=null)
+                    {
+                        if (!lab.Keep()) { reason=lab.ConnectionLost ? "device_changed" : "failed"; Application.ExitThread(); }
+#if !QDECK_KMDF_LAB
+                        else Report("renewed");
+#endif
+                        return;
+                    }
                     if (filter!=null)
                     {
+                        if (automatic && filterWatch.Alive() &&
+                            (topologyChanged || filterWatch.ConnectionLost || !BoardFilter.Recent(GetTickCount64(),lastInput))) {
+                            Standby();
+                            return;
+                        }
+                        if (!filterWatch.Alive() || filterWatch.ConnectionLost)
+                        {
+                            reason=filterWatch.ConnectionLost ? "device_changed" : "restored";
+                            Application.ExitThread();
+                            return;
+                        }
+                        if (proofDeadline!=0 && (elapsed.ElapsedMilliseconds>=proofDeadline || !Foreground())) {
+                            reason="filter_verify";
+                            Application.ExitThread();
+                            return;
+                        }
                         if (!filter.Drain()) { reason="failed"; Application.ExitThread(); return; }
                         if (elapsed.ElapsedMilliseconds < nextCheck) return;
                         nextCheck=elapsed.ElapsedMilliseconds+400;
-                        if (State(verified)!=1 || !filter.Valid()) { reason="removed"; Application.ExitThread(); }
+                        var current=Keyboards.Scan();
+                        if (!filterWatch.SameConnection(current) || !Keyboards.Accepts(current,verified,selected) ||
+                            !filter.Valid(current)) {
+                            if (automatic) Standby();
+                            else { reason="device_changed"; Application.ExitThread(); }
+                        }
+                        else if (pendingInput && !filter.AwaitingInput) {
+                            pendingInput=false;
+                            Report("locked");
+                        }
+                        else if (proofDeadline!=0 && !filter.AwaitingInput) {
+                            if (!Foreground() || elapsed.ElapsedMilliseconds>=proofDeadline ||
+                                !filterWatch.Alive() || filterWatch.ConnectionLost || stop || parent.HasExited) {
+                                reason="filter_verify";
+                                Application.ExitThread();
+                                return;
+                            }
+                            proofDeadline=0;
+                            Report("locked");
+                        }
+                        else Report("renewed");
                     }
-                    else if (lease.LostExternal(State)) { reason="removed"; Application.ExitThread(); }
                     return;
                 }
-                if (elapsed.ElapsedMilliseconds>20000) { reason="timeout"; Application.ExitThread(); return; }
-                if (candidate==null) return;
-                string id=candidate;
-                candidate=null;
+                if (elapsed.ElapsedMilliseconds>=20000) { reason="timeout"; Application.ExitThread(); return; }
+                string id=confirmation.Take(Foreground() && !F8Confirmation.Modified(),elapsed.ElapsedMilliseconds);
+                if (id==null || F8Confirmation.F8Down()) return;
                 var nodes=Keyboards.Scan();
-                if (stop || !Foreground() || !nodes.Any(n=>!n.Internal && n.Id==id)) return;
+                if (elapsed.ElapsedMilliseconds>=20000) { reason="timeout"; Application.ExitThread(); return; }
+                if (!ReadyToConfirm() || !Keyboards.Accepts(nodes,id,selected)) return;
                 Listen(false);
+                if (verifyOnly)
+                {
+                    reason=State(id)==1 ? "verified" : "failed";
+                    if (reason=="verified") {
+                        var group=nodes.First(n=>n.Id==id).Group;
+                        Report("keyboard:"+Keyboards.Identity(nodes.Where(n=>!n.Internal && n.Enabled && n.Group==group)));
+                    }
+                    Application.ExitThread();
+                    return;
+                }
                 bool acquired;
+                if (lab!=null)
+                {
+                    verified=id;
+                    acquired=lab.Start(nodes,id,ReadyToConfirm) && State(id)==1 && !lab.ConnectionLost && ReadyToConfirm();
+                }
+                else
                 if (useFilter)
                 {
                     verified=id;
+                    Report("arming");
                     filter=new KeyboardFilter();
-                    acquired=BoardFilter.Matches(nodes) && State(id)==1 && filter.Start() && State(id)==1;
+                    var sourceGroup=nodes.First(k=>k.Id==id).Group;
+                    selected=Keyboards.Identity(nodes.Where(n=>!n.Internal && n.Enabled && n.Group==sourceGroup));
+                    Report("keyboard:"+selected);
+                    acquired=BoardFilter.Matches(nodes) && filterWatch.BindExternal(nodes,id) &&
+                        filter.Start(nodes,FilterReady,id) && FilterReady();
                 }
-                else acquired=lease.Acquire(nodes,id,Change,State);
+                else acquired=false;
                 if (!acquired)
                 {
-                    reason="unsupported";
+                    reason=filter==null ? "unsupported" : (filter.Failure ?? "filter_verify");
+                    if (Heartbeat!=null && Heartbeat.ConnectionLost) reason="device_changed";
                     Application.ExitThread();
                     return;
                 }
                 active=true;
                 reason="restored";
                 ((Timer)sender).Interval=useFilter ? 50 : 500;
-                Report("locked");
+                if (lab!=null) ((Timer)sender).Interval=250;
+                if (filter!=null && filter.AwaitingInput) {
+                    proofDeadline=elapsed.ElapsedMilliseconds+6000;
+                    Report("trial");
+                }
+                else Report("locked");
             }
             catch { reason="failed"; Application.ExitThread(); }
         }
@@ -146,43 +340,128 @@ namespace QDeck.Sampling
         [STAThread]
         private static int Main(string[] args)
         {
+#if !QDECK_KMDF_LAB
+            if (args.Length==1 && args[0]=="--scope" && Console.IsOutputRedirected)
+            {
+                try {
+                    var boards=Keyboards.Scan();
+                    Report(LabSession.Summary(boards));
+                    foreach (var board in boards) {
+                        var role=board.Internal ? KeyboardUsage.Inspect(board.Id) : "external";
+                        Report(role+" "+(board.FilterAttached.HasValue ?
+                            (board.FilterAttached.Value ? "filtered" : "clear") : "unknown"));
+                    }
+                    return 0;
+                } catch (Exception) { return 1; }
+            }
+            if (args.Length==1 && (args[0]=="--list" || args[0]=="--inspect") && Console.IsOutputRedirected)
+            {
+                try {
+                    var nodes=Keyboards.Scan();
+                    var names=Keyboards.ExternalNames(nodes);
+                    if (args[0]=="--inspect") {
+                        // Only expose collection labels, never full device instances.
+                        var roles=nodes.Where(n=>n.Internal).Select(n=>{
+                            var col=System.Text.RegularExpressions.Regex.Match(n.Id,@"&COL([0-9A-F]{2})\\");
+                            var usage=n.Enabled ? KeyboardUsage.Inspect(n.Id) : "unknown";
+                            return usage+":"+(col.Success ? "COL"+col.Groups[1].Value : "HID");
+                        });
+                        Report("roles "+String.Join(" ",roles));
+                    }
+                    Report((nodes.Where(n=>n.Internal).Select(n=>n.Group).Distinct().Count()+" "+
+                        nodes.Where(n=>!n.Internal).Select(n=>n.Group).Distinct().Count()+" setup "+names).TrimEnd());
+                    return 0;
+                } catch (Exception) { return 1; }
+            }
+#endif
             int pid;
-            if (args.Length!=2 || (args[0]!="--guard" && args[0]!="--filter") || !Int32.TryParse(args[1],out pid)
+            if ((args.Length!=2 && args.Length!=3) || !Int32.TryParse(args[1],out pid)
                 || !Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
-            var guard = new KeyboardGuard { useFilter=args[0]=="--filter" };
+#if QDECK_KMDF_LAB
+            if (args[0]!="--lab") return 2;
+#else
+            // The supervisor owns the UI heartbeat. Only the independent
+            // worker opens a filter context, and releases on loss of either peer.
+            if (args[0]=="--auto" || args[0]=="--filter") {
+                if (args[0]=="--auto" && args.Length!=3) return 2;
+                if (args.Length==3 && (args[2].Length!=64 || !args[2].All(Uri.IsHexDigit))) return 2;
+                if (!BoardFilter.Installed()) { Report("unsupported"); return 2; }
+                return GuardSupervisor.Run(args,pid);
+            }
+            if (args[0]!="--compare" && args[0]!="--qdeck" && args[0]!="--verify" && args[0]!="--filter-worker" && args[0]!="--auto-worker") return 2;
+            if (args[0]=="--auto-worker" && args.Length!=3) return 2;
+            if (args[0].EndsWith("-worker") && !BoardFilter.Installed()) return 2;
+#endif
+            if (args.Length==3 && (args[2].Length!=64 || !args[2].All(Uri.IsHexDigit))) return 2;
+            var guard = new KeyboardGuard { selected=args.Length==3 ? args[2] : null, useFilter=args[0]=="--filter-worker" || args[0]=="--auto-worker", automatic=args[0]=="--auto-worker", verifyOnly=args[0]=="--verify" };
             try
             {
+                if (args[0]=="--lab" || args[0]=="--qdeck")
+                {
+                    guard.lab=new LabSession();
+                    guard.lab.WatchExternal(Keyboards.Scan());
+                }
+                if (guard.useFilter)
+                {
+                    guard.filterWatch=new LabSession();
+                    if (!guard.automatic) guard.filterWatch.WatchExternal(Keyboards.Scan());
+                }
                 guard.parent=Process.GetProcessById(pid);
                 guard.CreateHandle(new CreateParams { Parent=new IntPtr(-3) });
                 guard.Listen(true);
+                guard.confirmation.Reset(F8Confirmation.F8Down());
+                if (args[0]=="--compare") {
+                    guard.probe=new F8Probe(Keyboards.Scan(),guard.selected,guard.Foreground,
+                        ()=>guard.elapsed.ElapsedMilliseconds);
+                    if (!guard.Foreground() || !guard.probe.Start()) throw new InvalidOperationException();
+                }
                 new System.Threading.Thread(delegate() {
-                    try { Console.ReadLine(); }
+                    try {
+                        if (guard.Heartbeat==null) Console.ReadLine();
+                        else while (guard.Heartbeat.Beat(Console.ReadLine())) { }
+                    }
                     catch (System.IO.IOException) { }
                     finally { guard.stop=true; }
                 }) { IsBackground=true }.Start();
                 using (var timer=new Timer { Interval=125 })
                 {
                     timer.Tick+=guard.Poll;
+                    guard.elapsed.Restart();
                     timer.Start();
-                    Report("waiting");
+                    Report(guard.automatic ? "standby" : "waiting");
                     Application.Run();
                 }
             }
             catch { guard.reason="failed"; }
             finally
             {
-                try { if (guard.filter!=null) guard.filter.Dispose(); }
-                catch { guard.reason="unconfirmed"; }
-                for (int i=0; guard.lease.HasChanges && i<20; i++)
-                {
-                    if (guard.lease.Restore(Change,State)) break;
-                    if (i==0) Report("retry");
-                    System.Threading.Thread.Sleep(500);
+                if (guard.probe!=null) {
+                    guard.probe.Dispose();
+                    if (guard.reason!="failed") {
+                        Report("stats:"+guard.probe.Stats.Summary());
+                        guard.reason="compared";
+                    }
                 }
-                Report(guard.lease.HasChanges ? "unconfirmed" : guard.reason);
+                if (guard.lab!=null) {
+                    guard.lab.Dispose();
+                    if (!guard.lab.ReleaseConfirmed) guard.reason="unconfirmed";
+                }
+                try {
+                    if (guard.filter!=null) {
+                        guard.filter.Dispose();
+                        if (!guard.filter.ClearObserved) guard.reason="unconfirmed";
+                        else if (guard.reason=="restored") guard.reason="filter_stopped";
+                    }
+                }
+                catch { guard.reason="unconfirmed"; }
+                if (guard.filterWatch!=null) guard.filterWatch.Dispose();
+                Report(guard.reason);
                 if (guard.Handle!=IntPtr.Zero) guard.DestroyHandle();
             }
-            return guard.lease.HasChanges ? 3 : 0;
+            if (guard.reason=="unconfirmed") return 3;
+            if (guard.filter!=null && guard.reason=="filter_verify")
+                return guard.filter.Diagnostic==0 ? 36 : guard.filter.Diagnostic;
+            return 0;
         }
     }
 }

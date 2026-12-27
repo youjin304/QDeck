@@ -17,6 +17,10 @@ class SamplingTests(unittest.TestCase):
     def tearDown(self):
         close_sampler()
 
+    def test_simulated_sampler_never_arms_a_peripheral_shortcut(self):
+        self.assertEqual(sampler().request("shortcut toggle_internal_keyboard 75"), "unavailable")
+        self.assertEqual(sampler().request("shortcut clean_keyboard 75"), "unavailable")
+
     def test_pagefile_is_not_inferred_from_commit(self):
         import qdeck_hardware as hw
         with patch.object(hw, "_pagefile_bytes", return_value=(8 * 1024**3, 0)):
