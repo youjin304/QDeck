@@ -532,7 +532,7 @@ $window.Controls.Add($browse)
 
 $status = New-Object Windows.Forms.Label
 $keyboardOption = New-Object Windows.Forms.CheckBox
-$keyboardOption.Text = '安装后打开键盘驱动管理（可选，需外接键盘和管理员权限）'
+$keyboardOption.Text = '安装后打开键盘驱动管理（可选，FACEIT 禁止该驱动）'
 $keyboardOption.SetBounds(20, 218, 505, 30)
 $keyboardOption.Checked = $false
 $window.Controls.Add($keyboardOption)

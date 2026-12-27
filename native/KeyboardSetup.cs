@@ -28,7 +28,7 @@ namespace QDeck.Sampling
             Font=new Font("Microsoft YaHei UI",10);
             AutoScaleMode=AutoScaleMode.Dpi;
             AutoScaleDimensions=new SizeF(96,96);
-            ClientSize=new Size(578,366);
+            ClientSize=new Size(578,442);
             FormBorderStyle=FormBorderStyle.FixedDialog;
             StartPosition=FormStartPosition.CenterScreen;
             MaximizeBox=MinimizeBox=false;
@@ -38,7 +38,11 @@ namespace QDeck.Sampling
             title.SetBounds(24,20,528,41);
             status.SetBounds(25,68,528,86);
             status.ForeColor=Color.FromArgb(40,76,167);
-            detail.SetBounds(25,158,528,132);
+            var warning=new Label { ForeColor=Color.FromArgb(154,48,28),
+                Text=T("反作弊兼容风险：FACEIT 明确拦截 Interception 键盘驱动。退出 QDeck 后驱动仍可能加载。常玩受反作弊保护的游戏，建议不安装。",
+                    "Anti-cheat risk: FACEIT blocks this keyboard driver. Exiting QDeck does not unload it. If you play protected games, skip installation.") };
+            warning.SetBounds(25,155,528,76);
+            detail.SetBounds(25,235,528,132);
             detail.Text=T("Interception 1.0.1 · 实验功能，仅供非商业使用。\n安装只作用于内置打字接口。Windows 可能拒绝加载此旧签名驱动。请保留外接键盘和屏幕键盘等恢复途径，不要关闭系统安全保护。\n\n安装或解除挂载后，请自行重启，再打开 QDeck 完成检查。",
                 "Interception 1.0.1 · Experimental, non-commercial use only.\nOnly the internal typing interface is targeted. Windows may reject this legacy driver. Keep an external keyboard available and leave system security enabled.\n\nRestart Windows, then reopen QDeck to finish checks or removal.");
             install.Text=T("在线下载安装","Download");
@@ -47,11 +51,11 @@ namespace QDeck.Sampling
             close.Text=T("关闭","Close");
             int x=24;
             foreach(Button b in new[]{install,local,remove,close}) {
-                b.SetBounds(x,306,125,37);
+                b.SetBounds(x,382,125,37);
                 b.FlatStyle=FlatStyle.System;
                 x+=135;
             }
-            Controls.AddRange(new Control[]{title,status,detail,install,local,remove,close});
+            Controls.AddRange(new Control[]{title,status,warning,detail,install,local,remove,close});
             CancelButton=close;
             close.Click+=(s,e)=>Close();
             install.Click+=(s,e)=>Begin(null);
@@ -126,8 +130,8 @@ namespace QDeck.Sampling
 
         void Begin(string file)
         {
-            if(MessageBox.Show(this,T("确认用于非商业用途，并安装 Interception 键盘驱动？\n\n仅挂载到检测到的内置打字接口。若驱动无法加载，内置键盘可能暂时不可用。请先确认外接键盘能输入。安装后需要重启。",
-                "Confirm non-commercial use and install the Interception keyboard driver? A load failure could disable internal input. Verify that the external keyboard works first. Restart required."),
+            if(MessageBox.Show(this,T("确认用于非商业用途，并安装 Interception 键盘驱动？\n\nFACEIT 已禁止此驱动。部分游戏可能无法启动，恢复兼容性可能需要卸载驱动并重启。\n\n仅挂载到检测到的内置打字接口。若驱动无法加载，内置键盘可能暂时不可用。请先确认外接键盘能输入。安装后需要重启。",
+                "Confirm non-commercial use and install the Interception keyboard driver?\n\nFACEIT blocks this driver. Some games may require removal and a restart.\n\nA load failure could disable internal input. Verify that the external keyboard works first. Restart required."),
                 "QDeck",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
             Run(()=>{
                 byte[] sys=KeyboardPackage.Acquire(file);

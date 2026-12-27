@@ -12,6 +12,8 @@
 
 ### 安装与卸载键盘组件
 
+> **反作弊兼容提醒**　[FACEIT 官方说明](https://support.faceit.com/hc/en-us/articles/360014237259--Forbidden-driver-error-message-and-blocked-drivers)明确列出 Interception 的 keyboard.sys 和 mouse.sys。只安装键盘驱动也有冲突风险。另有 [Easy Anti-Cheat 用户报告](https://github.com/oblitum/Interception/issues/202)称游戏无法启动。无法据此推断必然封号。常玩受保护游戏的用户建议跳过可选驱动，其他功能仍可使用。退出 QDeck 不会卸载内核驱动，移除后需重启。已由其他工具手动配置设备级过滤的用户，请先按原方案解除挂载，不要直接删除驱动文件。
+
 **已装旧 5.37.1 的用户请手动下载重制版。** 退出托盘后运行新安装器更新，便携版请解压到新目录。版本号相同，旧版可能不会自动提示更新。
 
 1. 准备一把能打字的外接键盘，确认可使用 Windows 屏幕键盘。安装器可勾选「安装后打开键盘驱动管理」，也可从「外设 → 键盘管理 → 键盘驱动」进入。先退出自动屏蔽和正在进行的验证。
