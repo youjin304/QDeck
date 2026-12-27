@@ -40,6 +40,24 @@ def set_caption_colors(hwnd, background, text):
         return  # Native frame colors are optional.
 
 
+def recover_keyboard_driver(options):
+    """Run the managed journal check only for an elevated, live, packaged session."""
+    if (options.sim or options.dry_run or getattr(options, "keyboard_check", False)
+            or not getattr(sys, "frozen", False) or not is_admin()):
+        return
+    import winreg
+    from pathlib import Path
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\QDeckKeyboard"):
+            pass
+        helper = Path(__file__).resolve().parent / "data/QDeck.KeyboardSetup.exe"
+        result = subprocess.run([str(helper), "--recover"], creationflags=subprocess.CREATE_NO_WINDOW, timeout=12)
+        options.keyboard_recovery = result.returncode
+    except (OSError, subprocess.TimeoutExpired):
+        # Pending transactions still block the guard if recovery cannot run.
+        return
+
+
 def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())

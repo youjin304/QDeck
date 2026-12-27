@@ -3656,6 +3656,7 @@ def main(argv=None, startup=None):
         qdeck_windows.signal_existing_instance()
         return 0
     if startup is None and not options.sim:
+        qdeck_windows.recover_keyboard_driver(options)
         qdeck_hardware.identify_machine()
     cfg = startup.cfg if startup else qdeck_tray.load_config(options)[0]
     imported = cfg.get("ui", "font_file", default="")

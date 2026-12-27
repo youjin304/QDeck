@@ -385,8 +385,14 @@ namespace QDeck.Sampling
             if (args[0]=="--auto" || args[0]=="--filter") {
                 if (args[0]=="--auto" && args.Length!=3) return 2;
                 if (args.Length==3 && (args[2].Length!=64 || !args[2].All(Uri.IsHexDigit))) return 2;
-                if (!BoardFilter.Installed()) { Report("unsupported"); return 2; }
-                return GuardSupervisor.Run(args,pid);
+                using(var lease=new System.Threading.Mutex(false,BoardFilter.SessionLock)) {
+                    try { if(!lease.WaitOne(0)) { Report("filter_busy"); return 2; } }
+                    catch(System.Threading.AbandonedMutexException) {}
+                    try {
+                        if (!BoardFilter.Installed()) { Report("unsupported"); return 2; }
+                        return GuardSupervisor.Run(args,pid);
+                    } finally {lease.ReleaseMutex();}
+                }
             }
             if (args[0]!="--compare" && args[0]!="--qdeck" && args[0]!="--verify" && args[0]!="--filter-worker" && args[0]!="--auto-worker") return 2;
             if (args[0]=="--auto-worker" && args.Length!=3) return 2;

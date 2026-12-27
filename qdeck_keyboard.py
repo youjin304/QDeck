@@ -160,6 +160,7 @@ class KeyboardPanel(QObject):
                     self.saved = self.selected = token
                     self.alias = self.clean_alias(profile.get("alias"))
                     self.catalog.setdefault(token, "HID")
+        self.managing = False
         self.guard_target = None
         self.auto_locked = False
         self.phase = ""
@@ -187,6 +188,9 @@ class KeyboardPanel(QObject):
         line.addWidget(Art("keyboard",58))
         line.addWidget(self.summary, 1)
         line.addWidget(self.countdown)
+        self.driver = button("键盘驱动", self.manage_driver)
+        self.driver.setVisible(not (self.sim or self.check or self.owner.options.dry_run))
+        line.addWidget(self.driver)
         line.addWidget(self.lock)
         box.addLayout(line)
         pairing = QHBoxLayout()
@@ -458,6 +462,30 @@ class KeyboardPanel(QObject):
             self.populate()
         self.reconcile()
 
+    def manage_driver(self):
+        if self.managing or self.phase or self.auto.isChecked() or self.check or self.sim or self.owner.options.dry_run:
+            return
+        self.managing = True
+        self.render()
+
+        def run():
+            if getattr(sys, "frozen", False):
+                helper = guard_path().with_name("QDeck.KeyboardSetup.exe")
+            else:
+                from native.build import build_keyboard_setup
+                helper = build_keyboard_setup(guard_path().parent)
+            return subprocess.run([str(helper), "--manage"], creationflags=subprocess.CREATE_NO_WINDOW).returncode
+
+        def done(result):
+            self.managing = False
+            self.owner.options.keyboard_recovery = result
+            self.notice = self.RESULTS["failed"] if result not in (0, 3010) else ""
+            self.devices = None
+            self.render()
+            self.owner.refresh_peripherals(force=True)
+
+        self.owner.run_io(run, done, failure_result=1)
+
     def can_auto(self):
         return bool(not self.check and not self.sim and not self.owner.options.dry_run
                     and self.saved and self.selected == self.saved)
@@ -533,6 +561,7 @@ class KeyboardPanel(QObject):
             text = "内置已屏蔽   ·   外接已验证" if self.guard_mode in ("filter", "qdeck") else "内置已禁用   ·   外接已验证"
         lang.put(self.summary, ("模拟  ·  " if self.sim else "") + text)
         mode = self.selected_mode()
+        self.driver.setEnabled(not self.managing and not self.phase and not self.auto.isChecked())
         self.identify.setVisible(not self.phase)
         self.identify.setEnabled(not self.phase and not self.auto.isChecked() and
                                  (bool(mode and self.selected) if self.sim else bool(self.connected)
@@ -617,6 +646,9 @@ class KeyboardPanel(QObject):
             hint = "正在准备键盘验证…" if self.phase == "starting" else "正在确认内置键盘恢复…"
         elif self.notice:
             hint = self.notice
+        elif getattr(self.owner.options, "keyboard_recovery", 0) in (10, 3010):
+            hint = "请重启 Windows，再打开 QDeck 检查键盘驱动。"
+
         elif self.selected and self.selected not in self.connected:
             hint = "关联键盘已断开，内置键盘未屏蔽。"
         elif self.check and self.selected in self.connected:
@@ -639,6 +671,9 @@ class KeyboardPanel(QObject):
             hint = "模拟操作不影响实际键盘。"
         else:
             hint = "单独禁用需要可识别的内置和外接键盘。"
+        if self.managing:
+            for item in (self.lock, self.auto, self.identify, self.target, self.rename):
+                item.setEnabled(False)
         lang.put(self.hint, hint)
 
     def pulse(self):
@@ -657,6 +692,8 @@ class KeyboardPanel(QObject):
             self.stop_guard()
 
     def start_guard(self, mode):
+        if self.managing:
+            return
         self.notice = ""
         self.verify_until = None
         if mode == "auto":

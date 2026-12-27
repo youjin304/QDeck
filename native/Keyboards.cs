@@ -92,16 +92,21 @@ namespace QDeck.Sampling
             return null;
         }
 
-        internal static List<KeyboardNode> Scan(string deviceClass = ClassId)
+        internal static string[] InstanceIds(string deviceClass,bool present)
         {
-            const uint flags = 0x300;
+            uint flags=present ? 0x300u : 0x200u;
             uint size;
             if (CM_Get_Device_ID_List_SizeW(out size, deviceClass, flags) != 0 || size > 1000000)
                 throw new InvalidOperationException();
             var buffer = new char[Math.Max(1u,size)];
             if (CM_Get_Device_ID_ListW(deviceClass, buffer, size, flags) != 0) throw new InvalidOperationException();
+            return new string(buffer).ToUpperInvariant().Split(new[]{'\0'}, StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        internal static List<KeyboardNode> Scan(string deviceClass = ClassId)
+        {
             var result = new List<KeyboardNode>();
-            foreach (string id in new string(buffer).ToUpperInvariant().Split(new[] {'\0'}, StringSplitOptions.RemoveEmptyEntries))
+            foreach (string id in InstanceIds(deviceClass,true))
             {
                 uint node;
                 if (CM_Locate_DevNodeW(out node, id, 0) != 0) continue;

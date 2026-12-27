@@ -412,6 +412,13 @@ function Remove-CurrentEntries {
     try { Remove-InstallRecord $root } catch { "Windows 卸载登记：$($_.Exception.Message)" }
 }
 
+function Invoke-KeyboardSetup([string]$directory, [ValidateSet('--manage','--remove')] [string]$mode) {
+    $helper = Join-Path $directory '_internal\data\QDeck.KeyboardSetup.exe'
+    if (!(Test-PlainPath $helper $false)) { throw '缺少键盘驱动管理组件，请先修复 QDeck。' }
+    $manager = Start-Process -FilePath $helper -ArgumentList $mode -WorkingDirectory $directory -PassThru -Wait
+    return $manager.ExitCode
+}
+
 function Invoke-CurrentUninstall([Windows.Forms.IWin32Window]$owner = $null) {
     $script:cleanupPending = $false
     if (!(Test-CurrentInstall)) { return $false }
@@ -426,6 +433,21 @@ function Invoke-CurrentUninstall([Windows.Forms.IWin32Window]$owner = $null) {
         if (!(Test-CurrentInstall)) { throw '安装目录已变更。' }
         Assert-AppStopped $root
         Assert-InstallFilesReady $root
+        if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\QDeckKeyboard') {
+            $choice = [Windows.Forms.MessageBox]::Show($owner,
+                "同时移除 QDeck 管理的键盘驱动？选择「否」保留共享驱动。移除可能需要重启，再次运行卸载程序即可完成。", $name, 'YesNoCancel', 'Question', 'Button3')
+            if ($choice -eq 'Cancel') { return $false }
+            if ($choice -eq 'Yes') {
+                $result = Invoke-KeyboardSetup $root '--remove'
+                if ($result -eq 3010) {
+                    Show-Message '驱动解除挂载已提交。请重启 Windows 后再次卸载，现保留 QDeck 以便完成清理。' 'Information'
+                    return $false
+                }
+                if ($result -ne 0) { return $false }
+                Assert-AppStopped $root
+                Assert-InstallFilesReady $root
+            }
+        }
         [IO.Directory]::Move($root, $retired)
         $pending = @(Remove-CurrentEntries)
         try {
@@ -483,7 +505,7 @@ $window.StartPosition = 'CenterScreen'
 $window.FormBorderStyle = 'FixedDialog'
 $window.MaximizeBox = $false
 $window.MinimizeBox = $false
-$window.ClientSize = New-Object Drawing.Size(540, 330)
+$window.ClientSize = New-Object Drawing.Size(540, 359)
 $window.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
 $window.BackColor = [Drawing.Color]::FromArgb(234, 240, 247)
 
@@ -509,7 +531,12 @@ $browse.SetBounds(420, 99, 100, 30)
 $window.Controls.Add($browse)
 
 $status = New-Object Windows.Forms.Label
-$status.SetBounds(20, 238, 500, 29)
+$keyboardOption = New-Object Windows.Forms.CheckBox
+$keyboardOption.Text = '安装后打开键盘驱动管理（可选，需外接键盘和管理员权限）'
+$keyboardOption.SetBounds(20, 218, 505, 30)
+$keyboardOption.Checked = $false
+$window.Controls.Add($keyboardOption)
+$status.SetBounds(20, 261, 500, 29)
 $window.Controls.Add($status)
 
 $legacyLabel = New-Object Windows.Forms.Label
@@ -523,12 +550,12 @@ $window.Controls.Add($legacyPath)
 
 $remove = New-Object Windows.Forms.Button
 $remove.Text = '移除旧版…'
-$remove.SetBounds(20, 278, 110, 32)
+$remove.SetBounds(20, 307, 110, 32)
 $window.Controls.Add($remove)
 
 $uninstallButton = New-Object Windows.Forms.Button
 $uninstallButton.Text = '卸载 QDeck…'
-$uninstallButton.SetBounds(140, 278, 110, 32)
+$uninstallButton.SetBounds(140, 307, 110, 32)
 $window.Controls.Add($uninstallButton)
 
 function Update-LegacyPanel {
@@ -546,13 +573,13 @@ function Update-LegacyPanel {
 
 $cancel = New-Object Windows.Forms.Button
 $cancel.Text = '关闭'
-$cancel.SetBounds(422, 278, 97, 32)
+$cancel.SetBounds(422, 307, 97, 32)
 $cancel.Add_Click({ $window.Close() })
 $window.Controls.Add($cancel)
 $window.CancelButton = $cancel
 
 $install = New-Object Windows.Forms.Button
-$install.SetBounds(315, 278, 97, 32)
+$install.SetBounds(315, 307, 97, 32)
 $window.Controls.Add($install)
 $window.AcceptButton = $install
 
@@ -628,6 +655,13 @@ $install.Add_Click({
     $status.Refresh()
     try {
         Install-SelectedBundle (Test-CurrentInstall)
+        if ($keyboardOption.Checked) {
+            try {
+                $status.Text = '主程序已安装，正在打开键盘驱动管理…'
+                $status.Refresh()
+                [void](Invoke-KeyboardSetup $root '--manage')
+            } catch { Show-Message '主程序已安装。稍后可在「外设 → 键盘管理」中打开键盘驱动。' 'Warning' }
+        }
         $window.Close()
         Open-InstalledQDeck
     } catch {

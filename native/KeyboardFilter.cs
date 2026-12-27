@@ -52,7 +52,7 @@ namespace QDeck.Sampling
 
         // The keyboard-only LGPL user library and the original x64 driver are pinned independently.
         private const string LibraryHash="C5BFB42DC776E77B5D9FF54393947F923FE8C1628327B93E980534BDF732BC8E";
-        private const string DriverHash="2CB5EC142CFAC879BCE4A2F9549258DB972AEBBD24F4551B6B748B464EB7DBA9";
+        internal const string DriverHash="2CB5EC142CFAC879BCE4A2F9549258DB972AEBBD24F4551B6B748B464EB7DBA9";
 
         internal static bool ReviewedFile(string path,string expected)
         {
@@ -95,11 +95,31 @@ namespace QDeck.Sampling
             } catch (Exception) { return false; }
         }
 
+        internal const string Journal=@"SOFTWARE\QDeckKeyboard";
+        internal const string SessionLock=@"Global\QDeck.Keyboard.Operation.5371";
+
+        internal static bool Endpoint()
+        {
+            return QueryDosDevice("interception00",new StringBuilder(512),512)!=0;
+        }
+
+        internal static bool LibraryReady() { return ReviewedFile(LibraryPath(),LibraryHash); }
+
+        private static bool ReadyPhase()
+        {
+            try {
+                using(var key=Microsoft.Win32.Registry.LocalMachine.OpenSubKey(Journal)) {
+                    if(key==null) return true; // Previously scoped external installation.
+                    var data=key.GetValue("Transaction") as string[];
+                    return data!=null && data.Length==3 && data[2]=="active";
+                }
+            } catch {return false;}
+        }
+
         internal static bool Installed()
         {
             return Environment.Is64BitProcess && ClassIsClear("B","keyboard") && ClassIsClear("F","mouse") &&
-                QueryDosDevice("interception00",new StringBuilder(512),512)!=0 &&
-                ReviewedFile(LibraryPath(),LibraryHash) &&
+                ReadyPhase() && Endpoint() && LibraryReady() &&
                 ReviewedFile(Path.Combine(Environment.SystemDirectory,"drivers","keyboard.sys"),DriverHash);
         }
 

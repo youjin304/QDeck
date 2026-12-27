@@ -49,6 +49,16 @@ def build_keyboard_guard(output_dir, *, force=False):
                     ["System.Windows.Forms.dll"], force, kind="winexe")
 
 
+def build_keyboard_setup(output_dir, *, force=False):
+    folder = Path(__file__).resolve().parent
+    files = [folder / name for name in ("Keyboards.cs", "KeyboardFilter.cs", "KeyboardPackage.cs",
+             "KeyboardInstall.cs", "KeyboardMachine.cs", "KeyboardSetup.cs")]
+    return _compile(Path(output_dir) / "QDeck.KeyboardSetup.exe", [*files, *keyboard_session_sources()],
+                    ["System.Windows.Forms.dll", "System.Drawing.dll", "System.IO.Compression.dll",
+                     "System.ServiceProcess.dll"], force, kind="winexe",
+                    icon=folder.parent / "data/qdeck-shell.ico")
+
+
 def build_sampling(output_dir, *, force=False):
     native = Path(__file__).resolve().parent
     sources = [native / name for name in ("Sampling.cs", "CpuMetrics.cs", "GpuMetrics.cs", "HardwareMonitor.cs", "Chipset.cs",

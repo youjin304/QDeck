@@ -45,6 +45,7 @@ def prepare(options):
         qdeck_windows.signal_existing_instance()
         raise SystemExit(0)
     if not options.sim:
+        qdeck_windows.recover_keyboard_driver(options)
         profile = qdeck_hardware.identify_machine()
     session = TraySession(cfg, profile, options.sim)
     try:
