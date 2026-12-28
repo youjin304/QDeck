@@ -92,6 +92,106 @@ class KeyboardTests(unittest.TestCase):
             self.assertEqual(panel.phase, "")
         owner.close()
 
+    def test_space_cannot_toggle_focused_keyboard_controls(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout, QLineEdit
+        from qdeck_keyboard import KeyboardPanel
+        app = QApplication.instance() or QApplication([])
+        for automatic in (True, False):
+            with self.subTest(automatic=automatic), patch("qdeck_keyboard.threading.Thread"):
+                owner = QWidget()
+                self.addCleanup(owner.close)
+                owner.options = Mock(sim=False, benchmark=False, dry_run=False)
+                owner.quitting = False
+                owner.cfg = Mock()
+                owner.cfg.get.return_value = {}
+                box = QVBoxLayout(owner)
+                panel = KeyboardPanel(owner, box)
+                text = QLineEdit()
+                box.addWidget(text)
+                token = "D"*64
+                panel.update_devices((1, 1, "oem", {token: "USB"}))
+                panel.confirm_keyboard(token)
+                owner.show()
+                owner.activateWindow()
+                app.processEvents()
+                control = panel.auto if automatic else panel.lock
+                QTest.mouseClick(control, Qt.LeftButton)
+                panel.on_progress("standby" if automatic else "waiting")
+                self.assertTrue(control.hasFocus())
+                for status in (panel.phase, "locked"):
+                    if status == "locked":
+                        panel.on_progress(status)
+                    for _ in range(2):
+                        QTest.keyClick(control, Qt.Key_Space)
+                    self.assertEqual(panel.phase, status)
+                    self.assertEqual(panel.auto.isChecked(), automatic)
+                    self.assertFalse(panel.cancel.is_set())
+                text.setFocus()
+                QTest.keyClick(text, Qt.Key_Space)
+                self.assertEqual(text.text(), " ")
+                QTest.mouseClick(control, Qt.LeftButton)
+                self.assertTrue(panel.cancel.is_set())
+                owner.close()
+
+    def test_oem_link_manual_and_auto(self):
+        from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout
+        from qdeck_keyboard import KeyboardPanel
+        from qdeck_sampling import parse_keyboards
+        app = QApplication.instance() or QApplication([])
+        owner = QWidget()
+        owner.options = Mock(sim=False, benchmark=False, dry_run=False)
+        owner.quitting = False
+        owner.show_toast = owner.refresh_peripherals = Mock()
+        owner.cfg = Mock()
+        owner.cfg.get.return_value = {}
+        panel = KeyboardPanel(owner, QVBoxLayout(owner))
+        token = "E"*64
+        panel.update_devices(parse_keyboards(f"1 1 oem {token}:mixed:VVNC"))
+        self.assertEqual(panel.selected_mode(), "oem")
+        self.assertFalse(panel.auto.isEnabled())
+        panel.confirm_keyboard(token)
+        with patch("qdeck_keyboard.threading.Thread"):
+            panel.auto.click()
+            self.assertTrue(panel.oem_session)
+            owner.cfg.set.assert_called_with("oem:"+token, "keyboard_auto")
+            for state in ("standby", "locked", "standby", "locked"):
+                panel.on_progress(state)
+                self.assertEqual(panel.phase, state)
+            panel.stop_guard()
+            self.assertTrue(panel.cancel.is_set())
+            panel.on_progress("restored")
+            panel.update_devices((1, 1, "oem", {token: "USB"}))
+            panel.toggle_lock()
+            self.assertEqual(panel.guard_mode, "oem")
+            panel.on_progress("waiting")
+            self.assertTrue(panel.heartbeat.isActive())
+            panel.stop_guard()
+        owner.close()
+
+    def test_saved_auto_preserves_backend_on_startup_race(self):
+        from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout
+        from qdeck_keyboard import KeyboardPanel
+        app = QApplication.instance() or QApplication([])
+        token = "C"*64
+        for prefix in ("", "oem:"):
+            owner = QWidget()
+            owner.options = Mock(sim=False, benchmark=False, dry_run=False)
+            owner.quitting = False
+            owner.cfg = Mock()
+            profile = {"keyboard_link": {"token": token}, "keyboard_auto": prefix + token}
+            owner.cfg.get.side_effect = lambda key, default=None: profile.get(key, default)
+            with patch("qdeck_keyboard.threading.Thread"):
+                panel = KeyboardPanel(owner, QVBoxLayout(owner))
+                panel.update_devices((1, 1, "oem", {token: "USB"}))
+                app.processEvents()
+                self.assertTrue(panel.auto.isChecked())
+                self.assertEqual(panel.oem_session, bool(prefix))
+                panel.shutdown()
+                owner.cfg.set.assert_not_called()
+            owner.close()
+
     def test_saved_auto_waits_in_tray_and_shutdown_preserves_opt_in(self):
         from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout
         from qdeck_keyboard import KeyboardPanel
@@ -187,7 +287,7 @@ class KeyboardTests(unittest.TestCase):
         panel = KeyboardPanel(owner, QVBoxLayout(owner))
         panel.update_devices((1, 0, "qdeck"))
         self.assertFalse(panel.lock.isEnabled())
-        for ready in (True, "filter", "qdeck", "setup", None):
+        for ready in (True, "filter", "qdeck", "setup", "oem", None):
             panel.update_devices((1, 1, ready, {"A"*64: "External"}))
             self.assertEqual(panel.selected_mode(), "verify")
         with patch("qdeck_keyboard.threading.Thread"), patch("qdeck_keyboard.time.monotonic", return_value=100) as now:

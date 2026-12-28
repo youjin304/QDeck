@@ -153,7 +153,7 @@ namespace QDeck.Sampling
         private static string KeyboardSnapshot()
         {
             var boards = Keyboards.Scan();
-            return (LabSession.Summary(boards) + " " + Keyboards.ExternalNames(boards)).TrimEnd();
+            return (Ps2Support.Summary(boards) + " " + Keyboards.ExternalNames(boards)).TrimEnd();
         }
 
         private string Execute(string[] args)

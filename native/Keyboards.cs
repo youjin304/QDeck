@@ -6,14 +6,7 @@ using System.Text;
 
 namespace QDeck.Sampling
 {
-    internal sealed class KeyboardNode
-    {
-        internal string Id, Group, HardwareId;
-        internal bool Internal, Enabled, CanDisable;
-        internal bool? FilterAttached;
-    }
-
-    internal static class Keyboards
+    internal static partial class Keyboards
     {
         private const string ClassId = "{4d36e96b-e325-11ce-bfc1-08002be10318}";
         [StructLayout(LayoutKind.Sequential)]
@@ -175,21 +168,6 @@ namespace QDeck.Sampling
                 if (product.Length>0) return product;
             }
             return group.Split('\\')[0]+" HID";
-        }
-
-        internal static string Identity(IEnumerable<KeyboardNode> nodes)
-        {
-            var items=nodes.OrderBy(n=>n.Id,StringComparer.Ordinal).ToArray();
-            string fields=String.Join("\n",items.Select(n=>n.Group+"\0"+n.Id+"\0"+n.HardwareId));
-            using (var sha=System.Security.Cryptography.SHA256.Create())
-                return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(fields))).Replace("-","");
-        }
-
-        internal static bool Accepts(List<KeyboardNode> nodes,string id,string selected)
-        {
-            var key=nodes.FirstOrDefault(n=>!n.Internal && n.Enabled && n.Id==id);
-            return key!=null && (selected==null || selected==Identity(nodes.Where(
-                n=>!n.Internal && n.Enabled && n.Group==key.Group)));
         }
 
         private static string DisplayName(string group)

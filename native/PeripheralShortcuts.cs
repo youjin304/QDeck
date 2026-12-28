@@ -27,9 +27,9 @@ namespace QDeck.Sampling
                 case "toggle_internal_keyboard":
                     string snapshot = scan();
                     if (action == "identify_keyboard") return "verify " + snapshot;
-                    // Both backends still require a new foreground F8.
+                    // All manual backends still require a new foreground F8.
                     string[] fields = snapshot.Split(' ');
-                    bool ready = fields.Length >= 4 && fields[0] == "1" && (fields[2] == "qdeck" || fields[2] == "filter");
+                    bool ready = fields.Length >= 4 && fields[0] == "1" && (fields[2] == "qdeck" || fields[2] == "filter" || fields[2] == "oem");
                     return (ready ? "arm " : "unavailable ") + snapshot;
                 default: return "unavailable";
             }

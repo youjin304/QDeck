@@ -10,11 +10,6 @@ namespace QDeck.Sampling
     // Match the most specific PnP hardware ID, never a generic compatible ID.
     internal static class BoardFilter
     {
-        internal static bool Recent(long now,long last)
-        {
-            return last>=0 && now>=last && now-last<60000;
-        }
-
         internal static string PrimaryId(string ids)
         {
             string id=ids.Split('\0')[0].ToUpperInvariant();

@@ -66,8 +66,15 @@ if os.environ.get("QDECK_OFFLINE_TESTS"):
     lab = Path(os.environ["QDECK_OFFLINE_TESTS"]).resolve(strict=True)
     resources.extend((str(lab / item), "offline") for item in ("PolicyTest.dll", "GuardFixture.exe"))
 
+preview_hooks = []
+if os.environ.get("QDECK_PS2_PREVIEW") == "1":
+    from native.build import build_ps2_trial
+    resources.append((str(build_ps2_trial(Path(workpath) / "native", force=True)), "offline"))
+    preview_hooks.append(str(root / "tools/ps2_preview.py"))
+
 a = Analysis(
     [str(entry)], pathex=[str(root)], datas=resources,
+    runtime_hooks=preview_hooks,
     hiddenimports=["PIL.IcoImagePlugin", "PIL.JpegImagePlugin"],
     excludes=["clr", "clr_loader", "pythonnet", "tkinter", "_tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6.QtQml",
               "PySide6.QtQuick", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",

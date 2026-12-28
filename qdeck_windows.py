@@ -798,7 +798,7 @@ QT_HOTKEY_ACTIONS = (
     ("toggle_camera", "启用 / 禁用内置摄像头", "复用设备页的摄像头开关"),
     ("toggle_touchpad", "启用 / 禁用触摸板", ""),
     ("identify_keyboard", "识别外接键盘", ""),
-    ("toggle_internal_keyboard", "屏蔽 / 恢复内置键盘", "需要键盘过滤驱动和外接 F8 验证"),
+    ("toggle_internal_keyboard", "屏蔽 / 恢复内置键盘", "手动屏蔽需在外接键盘轻按 F8，恢复时无需验证"),
 )
 
 

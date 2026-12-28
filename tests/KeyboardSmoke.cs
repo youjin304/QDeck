@@ -173,11 +173,11 @@ internal static class KeyboardSmoke
         Check(PeripheralShortcuts.Resolve("toggle_touchpad", 65, released, noScan) == "touchpad");
         Check(PeripheralShortcuts.Resolve("clean_keyboard", 65, released, noScan) == "unavailable");
         Check(PeripheralShortcuts.Resolve("invalid", 65, released, noScan) == "unavailable");
-        foreach (string mode in new[] { "setup", "filter", "unsupported", "yes", "qdeck" }) {
+        foreach (string mode in new[] { "setup", "filter", "unsupported", "yes", "qdeck", "oem" }) {
             string snapshot = "1 1 " + mode + " external";
             Check(PeripheralShortcuts.Resolve("identify_keyboard", 65, released, () => snapshot) == "verify " + snapshot);
             Check(PeripheralShortcuts.Resolve("toggle_internal_keyboard", 65, released, () => snapshot)
-                == (mode == "qdeck" || mode == "filter" ? "arm " : "unavailable ") + snapshot);
+                == (mode == "qdeck" || mode == "filter" || mode == "oem" ? "arm " : "unavailable ") + snapshot);
         }
         // F8-only replay. A low-level callback may precede its own Raw Input.
         var timing=new F8Stats();
@@ -225,8 +225,8 @@ internal static class KeyboardSmoke
         slots[8]=external.HardwareId;
         Check(BoardFilter.Map(nodes,i=>slots[i])==null);
         slots[2]=second.HardwareId;
-        Check(BoardFilter.Recent(59999,0) && !BoardFilter.Recent(60000,0));
-        Check(!BoardFilter.Recent(5,-1) && !BoardFilter.Recent(5,8));
+        Check(KeyboardTiming.Fresh(749,0) && !KeyboardTiming.Fresh(750,0));
+        Check(!KeyboardTiming.Fresh(5,-1) && !KeyboardTiming.Fresh(5,8));
         CheckFiltering(nodes,slots);
         var map=BoardFilter.Map(nodes,i=>slots[i]);
         Check(map.Count==2 && map.ContainsKey(5) && !map.ContainsKey(8));

@@ -275,6 +275,8 @@ class Window(QWidget):
         self.hotkey.connect(self.on_hotkey, Qt.ConnectionType.QueuedConnection)
         self.sample_ready.connect(self.on_sample, Qt.ConnectionType.QueuedConnection)
         title = f"QDeck {APP_VERSION}"
+        if getattr(sys, "_qdeck_ps2_preview", False):
+            title += " · 原厂键盘预览（模拟）"
         self.setWindowTitle(f"{title} · PL1 测试版" if qdeck_cpu_pl1_test.enabled() else title)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, False)
         self.restore_window_layout()
@@ -1923,7 +1925,7 @@ class Window(QWidget):
         if self.quitting or self.options.sim or self.options.benchmark:
             return
         panel = getattr(self, "keyboard_panel", None)
-        if name == "toggle_internal_keyboard" and panel and panel.guard_mode in ("qdeck", "filter", "auto") and panel.phase in (
+        if name == "toggle_internal_keyboard" and panel and panel.guard_mode in ("qdeck", "filter", "auto", "oem") and panel.phase in (
                 "starting", "waiting", "locked", "standby", "pending"):
             # Recovery must not depend on the sampler or a connected receiver.
             panel.stop_guard()
@@ -1961,7 +1963,7 @@ class Window(QWidget):
             panel.update_devices(devices)
             if name == "identify_keyboard" and command == "verify" and panel.identify.isEnabled():
                 panel.identify_keyboard()
-            elif name == "toggle_internal_keyboard" and command == "arm" and panel.selected_mode() in ("qdeck", "filter"):
+            elif name == "toggle_internal_keyboard" and command == "arm" and panel.selected_mode() in ("qdeck", "filter", "oem"):
                 panel.toggle_lock()
             else:
                 self.show_toast(panel.hint.text())

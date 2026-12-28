@@ -189,7 +189,16 @@ class WindowShortcutTests(unittest.TestCase):
             panel.selected_mode.return_value = "filter"
             invoke("toggle_internal_keyboard", armed.replace("qdeck", "filter"))
             self.assertEqual(panel.toggle_lock.call_count, 2)
+            panel.selected_mode.return_value = "oem"
+            invoke("toggle_internal_keyboard", armed.replace("qdeck", "oem"))
+            self.assertEqual(panel.toggle_lock.call_count, 3)
             panel.phase = "locked"
+            panel.guard_mode = "oem"
+            host.request.reset_mock()
+            Window.peripheral_shortcut(window, "toggle_internal_keyboard")
+            panel.stop_guard.assert_called_once()
+            host.request.assert_not_called()
+            panel.stop_guard.reset_mock()
             panel.guard_mode = "filter"
             host.request.reset_mock()
             Window.peripheral_shortcut(window, "toggle_internal_keyboard")

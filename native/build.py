@@ -8,7 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-def _compile(target, sources, references, force, *, kind="exe", icon=None):
+def _compile(target, sources, references, force, *, kind="exe", icon=None, defines=()):
     inputs = [*sources, Path(__file__), *(path for path in references if isinstance(path, Path))]
     if icon:
         inputs.append(icon)
@@ -21,6 +21,7 @@ def _compile(target, sources, references, force, *, kind="exe", icon=None):
         binary = Path(staging) / target.name
         subprocess.run([
             str(compiler), "/nologo", "/codepage:65001", "/optimize+", "/platform:x64", f"/target:{kind}",
+            *(f"/define:{flag}" for flag in defines),
             f"/out:{binary}", *([f"/win32icon:{icon}"] if icon else []),
             *(f"/r:{path}" for path in references), *map(str, sources),
         ], check=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -38,15 +39,33 @@ def build_mux(output_dir, *, force=False):
 
 def keyboard_session_sources():
     folder = Path(__file__).resolve().parents[1] / "driver/QDeckKeyboard"
-    return [folder / "LabSession.cs", folder / "ExternalWatch.cs", folder / "KeyboardUsage.cs"]
+    return [Path(__file__).resolve().with_name("KeyboardPolicy.cs"),
+            folder / "LabSession.cs", folder / "ExternalWatch.cs", folder / "KeyboardUsage.cs"]
 
 
-def build_keyboard_guard(output_dir, *, force=False):
+def build_ps2_trial(output_dir, *, force=False):
     native = Path(__file__).resolve().parent
+    return _compile(Path(output_dir) / "QDeck.Ps2Trial.exe",
+                    [native / "KeyboardPolicy.cs", native / "Ps2Kb2Hid.cs", native / "Ps2Layout.cs",
+                     native / "Ps2Protocol.cs", native.parent / "tests/Ps2Reports.cs",
+                     native.parent / "tools/Ps2Trial.cs"], [], force)
+
+
+def ps2_metadata_sources():
+    native = Path(__file__).resolve().parent
+    return [native / "Ps2Support.cs", native / "Ps2Layout.cs", native.parent / "tools/Ps2DescriptorCheck.cs"]
+
+
+def build_keyboard_guard(output_dir, *, force=False, fault_lab=False):
+    native = Path(__file__).resolve().parent
+    if fault_lab and Path(output_dir).name != "ps2-bench":
+        raise ValueError("Use a dedicated ps2-bench directory for fault injection")
     return _compile(Path(output_dir) / "QDeck.Keyboard.exe",
                     [native / "Keyboards.cs", native / "KeyboardLease.cs", native / "KeyboardFilter.cs", native / "KeyboardGuard.cs", native / "GuardSupervisor.cs", native / "F8Probe.cs", native / "F8Confirmation.cs",
-                     *keyboard_session_sources()],
-                    ["System.Windows.Forms.dll"], force, kind="winexe")
+                     *keyboard_session_sources(), *ps2_metadata_sources(), native / "Ps2Live.cs",
+                     native / "Ps2Protocol.cs", native / "Ps2Kb2Hid.cs"],
+                    ["System.Windows.Forms.dll"], force or fault_lab or Path(output_dir).name == "ps2-bench", kind="winexe",
+                    defines=("QDECK_PS2", "QDECK_PS2_LAB") if fault_lab else ("QDECK_PS2",))
 
 
 def build_keyboard_setup(output_dir, *, force=False):
@@ -65,18 +84,19 @@ def build_sampling(output_dir, *, force=False):
                                           "SamplingHost.cs", "PeripheralShortcuts.cs", "Keyboards.cs", "KeyboardFilter.cs", "StartupTray.cs", "FirmwareReader.cs",
                                           "DisplaySwitch.cs", "WindowsDisplayIo.cs")]
     sources.extend(keyboard_session_sources())
+    sources.extend(ps2_metadata_sources())
     references = ["System.Management.dll", native.parent / "data/LibreHardwareMonitorLib.dll"]
     # The parent supplies both pipes. Do not allocate a Windows console for them.
     target = Path(output_dir) / "QDeck.Sampling.exe"
     try:
-        executable = _compile(target, sources, references, force, kind="winexe")
+        executable = _compile(target, sources, references, force, kind="winexe", defines=("QDECK_PS2",))
     except PermissionError as error:
         # A running source checkout can still own the prior pipe protocol.
         # Never replace its process, and never reuse the old binary for new code.
         if force or not target.is_file() or not error.filename2 or Path(error.filename2) != target:
             raise
         alternate = target.parent / "next" / target.name
-        executable = _compile(alternate, sources, references, False, kind="winexe")
+        executable = _compile(alternate, sources, references, False, kind="winexe", defines=("QDECK_PS2",))
     dependency = executable.with_name(references[1].name)
     if not dependency.exists() or dependency.stat().st_mtime_ns != references[1].stat().st_mtime_ns:
         shutil.copy2(references[1], dependency)

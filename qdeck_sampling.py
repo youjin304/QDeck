@@ -186,7 +186,7 @@ class KeyboardNames(dict):
 
 def parse_keyboards(response):
     inside, outside, ready, *entries = response.split()
-    mode = ready if ready in ("filter", "setup", "qdeck") else None if ready == "unsupported" else ready == "yes"
+    mode = ready if ready in ("filter", "setup", "qdeck", "oem") else None if ready == "unsupported" else ready == "yes"
     result = int(inside), int(outside), mode
     if not entries:
         return result

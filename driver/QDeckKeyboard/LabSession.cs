@@ -63,15 +63,10 @@ namespace QDeck.Sampling
             return !verified.Changed;
         }
 
-        internal static bool Fresh(long now,long stamp)
-        {
-            return stamp>=0 && now>=stamp && now-stamp<750;
-        }
-
+        internal static bool Fresh(long now,long stamp) { return KeyboardTiming.Fresh(now,stamp); }
         internal static bool NextPulse(long now,long previous,long stamp)
         {
-            // A delayed UI or suspended guard cannot revive an expired session.
-            return stamp>previous && Fresh(now,stamp) && (previous==-1 || Fresh(now,previous));
+            return KeyboardTiming.NextPulse(now,previous,stamp);
         }
 
         internal bool Beat(string line)

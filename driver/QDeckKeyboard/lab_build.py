@@ -11,7 +11,7 @@ native = here.parents[1]/"native"
 csc = Path(os.environ["SystemRoot"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 common = [csc, "/nologo", "/platform:x64", "/warnaserror+", "/optimize+",
           "/r:System.Windows.Forms.dll"]
-sources = [native/"Keyboards.cs", native/"KeyboardFilter.cs",
+sources = [native/"KeyboardPolicy.cs", native/"Keyboards.cs", native/"KeyboardFilter.cs",
           here/"LabSession.cs", here/"ExternalWatch.cs", here/"KeyboardUsage.cs"]
 run([*common, "/target:winexe", "/define:QDECK_KMDF_LAB", "/out:QDeck.Keyboard.Lab.exe",
      *sources, native/"KeyboardGuard.cs", native/"F8Probe.cs", native/"F8Confirmation.cs", native/"KeyboardLease.cs"], cwd=out, check=True)
