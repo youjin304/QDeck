@@ -40,6 +40,39 @@ namespace QDeck.Sampling
         private long candidateAt=-1;
         private long lastAck;
         private bool pendingInput, topologyChanged;
+        private string stopCause,changeCause,scanStage;
+        private int workerId;
+        private long lockedAt=-1,scanMs=-1,scanMax;
+        private void Cause(string value)
+        {
+            System.Threading.Interlocked.CompareExchange(ref stopCause,value,null);
+        }
+        private void Trace(string action,string detail)
+        {
+            if(!useFilter) return;
+            string backend="filter";
+#if QDECK_PS2
+            if(oem) backend="oem";
+#endif
+            KeyboardDiagnostics.Write(workerId,"mode="+(automatic ? "auto" : "manual")+
+                " backend="+backend+" event="+action+" "+detail);
+        }
+        private void Locked()
+        {
+            lockedAt=elapsed.ElapsedMilliseconds;
+            scanMs=-1;scanMax=0;
+            Report("locked");
+            Trace("locked","connection=verified");
+        }
+        private void Released(bool confirmed,string timing,long uiAge)
+        {
+            string action=lockedAt<0 ? "arm_failed" : "release";
+            Trace(action,"cause="+(stopCause ?? reason)+" result="+(confirmed ? "clear_confirmed" : "clear_unconfirmed")+
+                " duration_ms="+(lockedAt<0 ? -1 : elapsed.ElapsedMilliseconds-lockedAt)+
+                " ui_age_ms="+uiAge+" ui_max_gap_ms="+filterWatch.MaxGap+
+                " scan_ms="+scanMs+" scan_max_ms="+scanMax+timing);
+            lockedAt=-1;
+        }
         [DllImport("kernel32.dll")] private static extern long GetTickCount64();
         private KeyboardFilter filter;
 #if QDECK_PS2
@@ -53,12 +86,14 @@ namespace QDeck.Sampling
         private bool ReleaseOriginal()
         {
             if(original==null) return true;
+            long uiAge=filterWatch.PulseAge;
             original.Dispose();
 #if QDECK_PS2_LAB
             if(original.PeerRestored) Report("bench-peer-restored");
             if(original.ClearObserved) Report("bench-clear");
 #endif
             bool ok=original.ClearObserved;
+            Released(ok,original.Timing,uiAge);
             original=null;
             if(!ok) reason="unconfirmed";
             return ok;
@@ -66,7 +101,10 @@ namespace QDeck.Sampling
         private bool StartOriginal(System.Collections.Generic.List<KeyboardNode> nodes, string id)
         {
             original=new Ps2Live();
-            if(!original.Start(nodes,FilterReady,id)) return false;
+            if(!original.Start(nodes,FilterReady,id)) {
+                Cause(original.Failure ?? "oem_arm_failed");
+                return false;
+            }
 #if QDECK_PS2_LAB
             activeSince=GetTickCount64();
 #endif
@@ -87,19 +125,37 @@ namespace QDeck.Sampling
             }
 #endif
             if(!original.Keep() || !filterWatch.Alive()) {
+                Cause(original.Failure ?? "ui_heartbeat_timeout");
                 reason="restored";
                 Application.ExitThread();
                 return;
             }
             if(topologyChanged || filterWatch.ConnectionLost) {
+                Cause(filterWatch.ConnectionLost ? "linked_device_change" : changeCause);
                 if(automatic) Standby(); else Application.ExitThread();
                 return;
             }
             if(elapsed.ElapsedMilliseconds<nextCheck) return;
             nextCheck=elapsed.ElapsedMilliseconds+350;
-            var current=Keyboards.Scan();
-            if(!filterWatch.SameConnection(current) || !Keyboards.Accepts(current,verified,selected) ||
-               !original.Valid(current)) {
+            long start=elapsed.ElapsedMilliseconds;
+            string failure=null;
+            try {
+                scanStage="enumeration_error";
+                var current=Keyboards.Scan();
+                scanStage="connection_check_error";
+                if(!filterWatch.SameConnection(current)) failure="linked_interface_missing";
+                else if(!Keyboards.Accepts(current,verified,selected)) failure="linked_identity_changed";
+                else {
+                    scanStage="oem_validation_error";
+                    if(!original.Valid(current)) failure=original.Failure ?? "oem_invalid";
+                }
+                scanStage=null;
+            } finally {
+                scanMs=elapsed.ElapsedMilliseconds-start;
+                scanMax=Math.Max(scanMs,scanMax);
+            }
+            if(failure!=null) {
+                Cause(failure);
                 if(automatic) Standby(); else Application.ExitThread();
                 return;
             }
@@ -169,7 +225,9 @@ namespace QDeck.Sampling
             if(!ReleaseOriginal()) { Application.ExitThread();return false; }
 #endif
             if (filter!=null) {
+                long uiAge=filterWatch.PulseAge;
                 filter.Dispose();
+                Released(filter.ClearObserved,"",uiAge);
                 if (!filter.ClearObserved) {
                     reason="unconfirmed";
                     Application.ExitThread();
@@ -178,6 +236,8 @@ namespace QDeck.Sampling
                 filter=null;
             }
             topologyChanged=false;
+            changeCause=null;
+            if(!stop) stopCause=null;
             ignoredSource=IntPtr.Zero;
             filterWatch.Unbind();
             active=pendingInput=false;
@@ -216,7 +276,7 @@ namespace QDeck.Sampling
                 if(!StartOriginal(nodes,id)) {
                     reason="oem_failed";Application.ExitThread();return;
                 }
-                active=true;reason="restored";Report("locked");return;
+                active=true;reason="restored";Locked();return;
             }
 #endif
             if (filter==null) filter=new KeyboardFilter();
@@ -229,7 +289,7 @@ namespace QDeck.Sampling
             active=true;
             reason="restored";
             pendingInput=filter.AwaitingInput;
-            Report(pendingInput ? "pending" : "locked");
+            if(pendingInput) Report("pending"); else Locked();
         }
 
         protected override void WndProc(ref Message message)
@@ -239,6 +299,7 @@ namespace QDeck.Sampling
             else if (automatic && message.Msg==0xfe) {
                 // End any old mapping before accepting another keyboard report.
                 topologyChanged=active || filter!=null;
+                changeCause=message.WParam==new IntPtr(1) ? "raw_keyboard_arrival" : "raw_keyboard_removal";
                 ignoredSource=IntPtr.Zero;
                 source=IntPtr.Zero;
                 candidate=null;
@@ -283,7 +344,10 @@ namespace QDeck.Sampling
         {
             try
             {
-                if (stop || parent.HasExited) { Application.ExitThread(); return; }
+                if (stop || parent.HasExited) {
+                    Cause(stop ? "input_closed" : "parent_exited");
+                    Application.ExitThread(); return;
+                }
                 if (probe!=null) {
                     if (elapsed.ElapsedMilliseconds>=nextCheck) {
                         nextCheck=elapsed.ElapsedMilliseconds+500;
@@ -313,11 +377,13 @@ namespace QDeck.Sampling
                     {
                         if (automatic && filterWatch.Alive() &&
                             (topologyChanged || filterWatch.ConnectionLost)) {
+                            Cause(filterWatch.ConnectionLost ? "linked_device_change" : changeCause);
                             Standby();
                             return;
                         }
                         if (!filterWatch.Alive() || filterWatch.ConnectionLost)
                         {
+                            Cause(filterWatch.ConnectionLost ? "linked_device_change" : "ui_heartbeat_timeout");
                             reason=filterWatch.ConnectionLost ? "device_changed" : "restored";
                             Application.ExitThread();
                             return;
@@ -333,12 +399,13 @@ namespace QDeck.Sampling
                         var current=Keyboards.Scan();
                         if (!filterWatch.SameConnection(current) || !Keyboards.Accepts(current,verified,selected) ||
                             !filter.Valid(current)) {
+                            Cause("filter_mapping_changed");
                             if (automatic) Standby();
                             else { reason="device_changed"; Application.ExitThread(); }
                         }
                         else if (pendingInput && !filter.AwaitingInput) {
                             pendingInput=false;
-                            Report("locked");
+                            Locked();
                         }
                         else if (proofDeadline!=0 && !filter.AwaitingInput) {
                             if (!Foreground() || elapsed.ElapsedMilliseconds>=proofDeadline ||
@@ -348,7 +415,7 @@ namespace QDeck.Sampling
                                 return;
                             }
                             proofDeadline=0;
-                            Report("locked");
+                            Locked();
                         }
                         else Report("renewed");
                     }
@@ -413,9 +480,9 @@ namespace QDeck.Sampling
                     proofDeadline=elapsed.ElapsedMilliseconds+6000;
                     Report("trial");
                 }
-                else Report("locked");
+                else Locked();
             }
-            catch { reason="failed"; Application.ExitThread(); }
+            catch { Cause(scanStage ?? "worker_exception");reason="failed"; Application.ExitThread(); }
         }
 
         private static void Report(string text)
@@ -526,6 +593,10 @@ namespace QDeck.Sampling
 #endif
             }
 #endif
+            if(guard.useFilter) {
+                guard.workerId=Process.GetCurrentProcess().Id;
+                guard.Trace("start","state="+(guard.automatic ? "standby" : "waiting"));
+            }
             try
             {
                 if (args[0]=="--lab" || args[0]=="--qdeck")
@@ -550,9 +621,14 @@ namespace QDeck.Sampling
                 new System.Threading.Thread(delegate() {
                     try {
                         if (guard.Heartbeat==null) Console.ReadLine();
-                        else while (guard.Heartbeat.Beat(Console.ReadLine())) { }
+                        else while (true) {
+                            string line=Console.ReadLine();
+                            if(guard.Heartbeat.Beat(line)) continue;
+                            guard.Cause(KeyboardDiagnostics.StopReason(line) ?? guard.Heartbeat.PulseFailure);
+                            break;
+                        }
                     }
-                    catch (System.IO.IOException) { }
+                    catch (System.IO.IOException) { guard.Cause("pipe_error"); }
                     finally { guard.stop=true; }
                 }) { IsBackground=true }.Start();
                 using (var timer=new Timer { Interval=125 })
@@ -580,7 +656,9 @@ namespace QDeck.Sampling
                 }
                 try {
                     if (guard.filter!=null) {
+                        long uiAge=guard.filterWatch.PulseAge;
                         guard.filter.Dispose();
+                        guard.Released(guard.filter.ClearObserved,"",uiAge);
                         if (!guard.filter.ClearObserved) guard.reason="unconfirmed";
                         else if (guard.reason=="restored") guard.reason="filter_stopped";
                     }
@@ -591,6 +669,10 @@ namespace QDeck.Sampling
 #endif
                 if (guard.filterWatch!=null) guard.filterWatch.Dispose();
                 Report(guard.reason);
+                if(guard.useFilter) {
+                    guard.Trace("end","cause="+(guard.stopCause ?? guard.reason)+" status="+guard.reason);
+                    KeyboardDiagnostics.Flush();
+                }
                 if (guard.Handle!=IntPtr.Zero) guard.DestroyHandle();
             }
             if (guard.reason=="unconfirmed") return 3;

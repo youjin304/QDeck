@@ -1928,7 +1928,7 @@ class Window(QWidget):
         if name == "toggle_internal_keyboard" and panel and panel.guard_mode in ("qdeck", "filter", "auto", "oem") and panel.phase in (
                 "starting", "waiting", "locked", "standby", "pending"):
             # Recovery must not depend on the sampler or a connected receiver.
-            panel.stop_guard()
+            panel.stop_guard("shortcut")
             return
         if self.shortcut_pending:
             return

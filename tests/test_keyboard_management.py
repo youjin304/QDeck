@@ -11,6 +11,27 @@ from native.build import _compile, keyboard_session_sources
 
 
 class KeyboardTests(unittest.TestCase):
+    def test_diagnostic_codes_and_rotation_without_devices(self):
+        root = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory() as tmp:
+            program = _compile(Path(tmp) / "Diagnostics.exe", [
+                root / "native/KeyboardPolicy.cs", root / "native/KeyboardDiagnostics.cs",
+                root / "tests/KeyboardDiagnosticsSmoke.cs"], [], True)
+            subprocess.run([program], cwd=tmp, check=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def test_stop_cause_crosses_pipe_once_and_cannot_renew_lease(self):
+        from queue import Queue
+        from qdeck_keyboard import _GuardCancel, _send_pulses
+        for cause in ("button", "shortcut", "auto_off", "ack_timeout", "queue_full", "shutdown"):
+            cancel = _GuardCancel()
+            cancel.note(cause)
+            cancel.note("auto_off")
+            cancel.set()
+            read, write = os.pipe()
+            with os.fdopen(read, "rb") as stream:
+                _send_pulses(os.fdopen(write, "wb"), Queue(), cancel, Mock())
+                self.assertEqual(stream.read(), f"stop:{cause}\n".encode("ascii"))
+
     def test_device_grouping_and_lease_recovery(self):
         root = Path(__file__).resolve().parents[1]
         with TemporaryDirectory() as tmp:
@@ -333,6 +354,7 @@ class KeyboardTests(unittest.TestCase):
             panel.pulse()
             panel.pulse()
             self.assertTrue(panel.cancel.is_set())
+            self.assertEqual(panel.cancel.reason, "queue_full")
             self.assertFalse(panel.heartbeat.isActive())
             self.assertEqual(panel.phase, "stopping")
         owner.close()
@@ -429,6 +451,7 @@ class KeyboardTests(unittest.TestCase):
                     ticks.return_value = 1600
                     panel.pulse()
                     self.assertTrue(panel.guard_stalled)
+                    self.assertEqual(panel.cancel.reason, "ack_timeout")
                     self.assertTrue(panel.cancel.is_set())
                     self.assertTrue(panel.pulses.empty())
                     self.assertEqual(panel.phase, "stopping")

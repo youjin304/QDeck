@@ -33,6 +33,15 @@ namespace QDeck.Sampling
         private const uint Arm=0x22a004, Renew=0x22a008, Release=0x22a00c;
         private readonly List<SafeFileHandle> files=new List<SafeFileHandle>();
         private long pulse=-1;
+        private long maxGap;
+        internal string PulseFailure { get; private set; }
+        internal long PulseAge {
+            get {
+                long last=System.Threading.Interlocked.Read(ref pulse);
+                return last<0 ? -1 : GetTickCount64()-last;
+            }
+        }
+        internal long MaxGap { get {return System.Threading.Interlocked.Read(ref maxGap);} }
         private string[] targets;
         private string external;
         private readonly Dictionary<string,ExternalWatch> watches=new Dictionary<string,ExternalWatch>();
@@ -72,15 +81,23 @@ namespace QDeck.Sampling
         internal bool Beat(string line)
         {
             long stamp;
-            if (!Int64.TryParse(line,out stamp) ||
-                !NextPulse(GetTickCount64(),System.Threading.Interlocked.Read(ref pulse),stamp)) return false;
+            if (!Int64.TryParse(line,out stamp)) { PulseFailure="invalid_pulse";return false; }
+            long previous=System.Threading.Interlocked.Read(ref pulse), now=GetTickCount64();
+            if (!NextPulse(now,previous,stamp)) {
+                PulseFailure=stamp<=previous ? "ui_pulse_order" : stamp>now ? "ui_pulse_future" :
+                    !Fresh(now,stamp) ? "ui_pulse_delayed" : "ui_heartbeat_timeout";
+                return false;
+            }
             System.Threading.Interlocked.Exchange(ref pulse,stamp);
+            if(previous>=0 && stamp-previous>maxGap)
+                System.Threading.Interlocked.Exchange(ref maxGap,stamp-previous);
             return true;
         }
 
         internal bool Alive()
         {
-            return Fresh(GetTickCount64(),System.Threading.Interlocked.Read(ref pulse));
+            long stamp=System.Threading.Interlocked.Read(ref pulse);
+            return Fresh(GetTickCount64(),stamp);
         }
 
         private static string Parent(string path)

@@ -51,6 +51,14 @@ namespace QDeck.Sampling
             return stamp>=0 && now>=stamp && now-stamp<750;
         }
 
+        // Peer writes can cross a clock tick during a process or shared memory
+        // read. Sample time only after both stamps have been captured.
+        internal static bool FreshPair(long worker,long guard,Func<long> clock,out long now)
+        {
+            now=clock();
+            return Fresh(now,worker) && Fresh(now,guard);
+        }
+
         internal static bool NextPulse(long now,long previous,long stamp)
         {
             // A delayed UI or suspended guard cannot revive an expired session.

@@ -62,7 +62,7 @@ def build_keyboard_guard(output_dir, *, force=False, fault_lab=False):
         raise ValueError("Use a dedicated ps2-bench directory for fault injection")
     return _compile(Path(output_dir) / "QDeck.Keyboard.exe",
                     [native / "Keyboards.cs", native / "KeyboardLease.cs", native / "KeyboardFilter.cs", native / "KeyboardGuard.cs", native / "GuardSupervisor.cs", native / "F8Probe.cs", native / "F8Confirmation.cs",
-                     *keyboard_session_sources(), *ps2_metadata_sources(), native / "Ps2Live.cs",
+                     *keyboard_session_sources(), *ps2_metadata_sources(), native / "Ps2Live.cs", native / "KeyboardDiagnostics.cs",
                      native / "Ps2Protocol.cs", native / "Ps2Kb2Hid.cs"],
                     ["System.Windows.Forms.dll"], force or fault_lab or Path(output_dir).name == "ps2-bench", kind="winexe",
                     defines=("QDECK_PS2", "QDECK_PS2_LAB") if fault_lab else ("QDECK_PS2",))

@@ -19,9 +19,10 @@ namespace QDeck.Sampling
         [DllImport("kernel32.dll")] static extern bool DeviceIoControl(SafeFileHandle device,uint code,
             IntPtr input,int length,[In,Out] byte[] output,int size,out int count,IntPtr async);
 
-        const int Phase=0, Ready=4, Worker=8, Guard=16, Retired=24, Result=28;
+        const int Phase=0, Ready=4, Worker=8, Guard=16, Retired=24, Result=28, BlockedSince=32;
         const int Idle=0, Selecting=1, Probe=2, Enabled=3, Done=4;
         static long Now {get {return GetTickCount64();}}
+        static readonly Func<long> ReadClock=()=>Now;
         MemoryMappedFile shared;
         MemoryMappedViewAccessor map;
         SafeFileHandle file;
@@ -34,6 +35,12 @@ namespace QDeck.Sampling
         bool writing,disposed,rescue;
         internal bool ClearObserved {get; private set;}
         internal bool PeerRestored {get; private set;}
+        internal string Failure {get; private set;}
+        long workerAge=-1,guardAge=-1,workerMax,guardMax;
+        internal string Timing {
+            get {return " worker_age_ms="+workerAge+" guard_age_ms="+guardAge+
+                " worker_max_ms="+workerMax+" guard_max_ms="+guardMax;}
+        }
         internal bool PeerDead {get {return peer==null || peer.HasExited;}}
         int Step {get {return map.ReadInt32(Phase);} set {map.Write(Phase,value);}}
         internal Ps2Live() { ClearObserved=true; }
@@ -86,12 +93,22 @@ namespace QDeck.Sampling
             return false;
         }
 
+        bool BeatsFresh()
+        {
+            long a=map.ReadInt64(Worker), b=map.ReadInt64(Guard), now;
+            bool ok=KeyboardTiming.FreshPair(a,b,ReadClock,out now);
+            workerAge=now-a;guardAge=now-b;
+            workerMax=Math.Max(workerMax,workerAge);
+            guardMax=Math.Max(guardMax,guardAge);
+            if(!ok) Failure=KeyboardDiagnostics.BeatFailure(now,a,b);
+            return ok;
+        }
         bool Healthy()
         {
-            long now=Now;
-            return !PeerDead && map.ReadInt32(Retired)==0 &&
-                KeyboardTiming.Fresh(now,map.ReadInt64(Worker)) &&
-                KeyboardTiming.Fresh(now,map.ReadInt64(Guard));
+            bool exited=PeerDead;
+            if(map.ReadInt32(Retired)!=0) {Failure="guard_recovering";return false;}
+            if(exited) {Failure="guard_exited";return false;}
+            return BeatsFresh();
         }
         internal bool Keep()
         {
@@ -101,8 +118,12 @@ namespace QDeck.Sampling
         }
         internal bool Valid(List<KeyboardNode> nodes)
         {
-            return Healthy() && Keyboards.InspectPs2Stack(nodes)==Keyboards.Ps2Stack.NoInterceptionDetected &&
-                Ps2DescriptorCheck.FindControl()==target;
+            if(!Healthy()) return false;
+            if(Keyboards.InspectPs2Stack(nodes)!=Keyboards.Ps2Stack.NoInterceptionDetected)
+                Failure="oem_stack_changed";
+            else if(Ps2DescriptorCheck.FindControl()!=target) Failure="oem_control_changed";
+            else return true;
+            return false;
         }
 
         internal bool Start(List<KeyboardNode> nodes,Func<bool> stillReady,string id)
@@ -141,7 +162,9 @@ namespace QDeck.Sampling
                 Step=Enabled;
                 wire.Enable();
                 writing=false;
-                return wire.Observe()==Ps2State.TypingBlocked && Keep() && stillReady();
+                if(wire.Observe()!=Ps2State.TypingBlocked || !Keep() || !stillReady()) return false;
+                map.Write(BlockedSince,Now);
+                return true;
             } catch(Exception) {return false;}
             finally {writing=false;}
         }
@@ -153,14 +176,22 @@ namespace QDeck.Sampling
                 bool dead=worker.HasExited;
                 int step=Step;
                 if(step==Done) return 0;
-                if(dead || !KeyboardTiming.Fresh(Now,map.ReadInt64(Worker)) ||
-                   !KeyboardTiming.Fresh(Now,map.ReadInt64(Guard))) {
+                bool fresh=BeatsFresh();
+                if(dead || !fresh) {
                     map.Write(Retired,1);
                     if(step==Idle) return 0;
-                    bool blocked=wire.Observe()==Ps2State.TypingBlocked;
-                    bool ok=Clear();
-                    map.Write(Result,ok ? (blocked ? 2 : 1) : -1);
-                    return ok ? 0 : 3;
+                    bool ok=false;
+                    try {
+                        bool blocked=wire.Observe()==Ps2State.TypingBlocked;
+                        ok=Clear();
+                        map.Write(Result,ok ? (blocked ? 2 : 1) : -1);
+                        return ok ? 0 : 3;
+                    } finally {
+                        long since=map.ReadInt64(BlockedSince);
+                        KeyboardDiagnostics.Write(worker.Id,"event=rescue cause="+(dead ? "worker_exited" : Failure)+
+                            " result="+(ok ? "clear_confirmed" : "clear_unconfirmed")+
+                            " duration_ms="+(since>0 ? Now-since : -1)+Timing);
+                    }
                 }
                 if(step==Probe && map.ReadInt32(Ready)==1) {
                     if(wire.Observe()!=Ps2State.TypingSelected || !Clear()) {
@@ -189,6 +220,7 @@ namespace QDeck.Sampling
                     return device.Watch(owner);
                 }
             } catch(Exception) {return 3;}
+            finally {KeyboardDiagnostics.Flush();}
         }
 
 #if QDECK_PS2_LAB

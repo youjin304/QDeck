@@ -14,7 +14,7 @@ common = [csc, "/nologo", "/platform:x64", "/warnaserror+", "/optimize+",
 sources = [native/"KeyboardPolicy.cs", native/"Keyboards.cs", native/"KeyboardFilter.cs",
           here/"LabSession.cs", here/"ExternalWatch.cs", here/"KeyboardUsage.cs"]
 run([*common, "/target:winexe", "/define:QDECK_KMDF_LAB", "/out:QDeck.Keyboard.Lab.exe",
-     *sources, native/"KeyboardGuard.cs", native/"F8Probe.cs", native/"F8Confirmation.cs", native/"KeyboardLease.cs"], cwd=out, check=True)
+     *sources, native/"KeyboardGuard.cs", native/"KeyboardDiagnostics.cs", native/"F8Probe.cs", native/"F8Confirmation.cs", native/"KeyboardLease.cs"], cwd=out, check=True)
 run([*common, "/out:LabTest.exe", *sources, here/"LabTest.cs"], cwd=out, check=True)
 run([out/"LabTest.exe"], timeout=10, check=True, creationflags=CREATE_NO_WINDOW)
 run([tools/"cl.exe", "/nologo", "/W4", "/WX", "/O2", "/Zl", "/LD", here/"policy_test.c", here/"input_test.c",

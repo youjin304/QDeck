@@ -39,6 +39,14 @@
 
 无线键盘关机或没电时，接收器可能仍显示在线。此时可用鼠标点击「恢复内置键盘」或拔出键盘接收器。
 
+### 内置键盘意外恢复时如何排查
+
+本次 5.37.1 修订修正了心跳检查期间收到新时间戳时的误判，保留 750 毫秒的故障保护。若内置键盘意外恢复，可在资源管理器地址栏输入 `%LOCALAPPDATA%\QDeck\Keyboard`，打开 `keyboard.log`，按 `worker` 编号查找同一次会话的记录。
+
+- `event=locked` 表示已屏蔽。`event=release` 或 `event=rescue` 记录恢复原因、持续时间和结果。`clear_confirmed` 表示已确认解除，`clear_unconfirmed` 表示尚未确认，请先检查内置键盘能否输入。
+- `user_button` 和 `user_shortcut` 表示主动恢复。`linked_device_change` 表示关联设备发生变化。`ui_heartbeat_timeout`、`worker_heartbeat_timeout`、`guard_heartbeat_timeout` 分别对应界面、工作进程和守护进程心跳超时。
+- 日志仅保存在本机，不记录按键内容或设备序列号。每份上限 256 KiB，保留当前文件和上一份 `keyboard.log.1`。突然断电、多个进程同时退出或日志目录不可写时，可能缺少最后的记录。
+
 ### 外设快捷键
 
 从「外设 → 全局快捷键」或「设置 → 快捷键 → 全局快捷键」进入。可为触摸板、内置摄像头、识别外接键盘、屏蔽 / 恢复内置键盘和按键屏蔽分别录制组合键，再点「应用快捷键」。新增动作默认留空。请保留 Windows 切换触摸板使用的 Ctrl+Win+F24。

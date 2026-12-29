@@ -21,6 +21,15 @@ _ticks = ctypes.windll.kernel32.GetTickCount64
 _ticks.restype = ctypes.c_ulonglong
 
 
+class _GuardCancel(threading.Event):
+    # Fixed reason tokens only. The sender still closes the pipe on every exit.
+    reason = None
+
+    def note(self, reason):
+        if self.reason is None:
+            self.reason = reason
+
+
 def _send_pulses(pipe, pulses, cancel, filter_child=None):
     last = time.monotonic()
     try:
@@ -30,6 +39,7 @@ def _send_pulses(pipe, pulses, cancel, filter_child=None):
                     stamp = pulses.get(timeout=0.1)
                 except Empty:
                     if filter_child is not None and time.monotonic() - last >= 1.5:
+                        cancel.note("pulse_timeout")
                         cancel.set()
                         break
                     continue
@@ -37,6 +47,9 @@ def _send_pulses(pipe, pulses, cancel, filter_child=None):
                 if cancel.is_set():
                     break
                 pipe.write(f"{stamp}\n".encode("ascii"))
+                pipe.flush()
+            if filter_child is not None and cancel.reason:
+                pipe.write(f"stop:{cancel.reason}\n".encode("ascii"))
                 pipe.flush()
     except (OSError, ValueError):
         cancel.set()
@@ -77,6 +90,8 @@ def _filter_messages(child, cancel):
         if cancel.is_set() and stopping is None:
             stopping = now + 3
         if now >= deadline or (stopping is not None and now >= stopping):
+            if isinstance(cancel, _GuardCancel) and not cancel.is_set():
+                cancel.note("report_timeout")
             return
         if not peek(pipe, None, 0, None, ctypes.byref(available), None):
             return
@@ -178,7 +193,7 @@ class KeyboardPanel(QObject):
         self.deadline = 0
         self.notice = ""
         self.process = None
-        self.cancel = threading.Event()
+        self.cancel = _GuardCancel()
         self.heartbeat = QTimer(self, interval=250)
         self.heartbeat.timeout.connect(self.pulse)
         self.timer = QTimer(self, interval=250)
@@ -538,7 +553,7 @@ class KeyboardPanel(QObject):
         if checked:
             self.start_guard("auto")
         elif self.guard_mode == "auto" and self.phase:
-            self.stop_guard()
+            self.stop_guard("auto_off")
         self.render()
 
     def reconcile(self):
@@ -788,11 +803,11 @@ class KeyboardPanel(QObject):
             if (self.guard_mode in self.HEARTBEAT_MODES and self.last_ack is not None
                     and now - self.last_ack >= self.ACK_TIMEOUT_MS):
                 self.guard_stalled = True
-                self.stop_guard()
+                self.stop_guard("ack_timeout")
                 return
             self.pulses.put_nowait(now)
         except Full:
-            self.stop_guard()
+            self.stop_guard("queue_full")
 
     def start_guard(self, mode):
         if self.managing:
@@ -812,7 +827,7 @@ class KeyboardPanel(QObject):
             self.oem_session = mode == "oem"
         self.guard_mode = mode
         self.phase = "starting"
-        self.cancel = threading.Event()
+        self.cancel = _GuardCancel()
         if mode in self.HEARTBEAT_MODES:
             self.pulses = Queue(maxsize=1)
         threading.Thread(target=self.guard, name="keyboard-guard", daemon=True).start()
@@ -950,7 +965,8 @@ class KeyboardPanel(QObject):
                 self.heartbeat.start()
         self.render()
 
-    def stop_guard(self):
+    def stop_guard(self, reason="button"):
+        self.cancel.note(reason)
         if self.auto.isChecked():
             self.auto.setChecked(False)
             if not self.sim:
@@ -980,4 +996,4 @@ class KeyboardPanel(QObject):
         self.auto.setChecked(False)
         self.auto.blockSignals(False)
         if self.phase:
-            self.stop_guard()
+            self.stop_guard("shutdown")

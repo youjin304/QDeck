@@ -235,6 +235,17 @@ internal static class Ps2Kb2HidSmoke
         Binding.Role=id=>"typing";
         Check(Binding.Target(Nodes)==null,"multiple typing collections");
 
+        // The guard publishes a newer timestamp while the worker checks it.
+        long tick=1000,sample;
+        Func<long> clock=()=>tick;
+        Func<long> readGuard=()=>{tick=1016;return tick;};
+        Check(KeyboardTiming.FreshPair(980,readGuard(),clock,out sample) && sample==1016,"heartbeat crosses clock tick");
+        Check(KeyboardTiming.FreshPair(267,267,clock,out sample),"both beats under 750 ms");
+        Check(!KeyboardTiming.FreshPair(266,1016,clock,out sample) &&
+              !KeyboardTiming.FreshPair(1016,266,clock,out sample),"either peer expired");
+        Check(!KeyboardTiming.FreshPair(1017,1016,clock,out sample) &&
+              !KeyboardTiming.FreshPair(1016,1017,clock,out sample),"reject future peer");
+
         var watch=new Ps2Watch();
         Check(watch.PeersAlive(100,100,100) && !watch.PeersAlive(200,99,200),"backwards heartbeat");
         watch=new Ps2Watch();
