@@ -1,0 +1,7 @@
+PawnIO.Modules 0.2.12
+LpcACPIEC.bin, unmodified signed upstream module
+Copyright (C) 2023 namazso <admin@namazso.eu>
+LGPL-2.1-or-later. See COPYING and the corresponding upstream source in source.zip.
+https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12
+Source commit 40a95f0c812b09f78e05b2d5aa4614cbcef67b0a
+The separate PawnIO driver and PawnIOLib are not distributed by QDeck.

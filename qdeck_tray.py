@@ -87,6 +87,7 @@ class TraySession:
         self.simulated = simulated
         self.worker = None
         self.record = None
+        self.unexpected = 0
         self.action = "show"
 
     def wait(self):
@@ -127,11 +128,15 @@ class TraySession:
                     return "background"
                 if time.monotonic() >= next_log_check:
                     next_log_check = time.monotonic() + 60
-                    logs = qdeck_diagnostics.recent_acpi_events(timeouts_only=True, minutes=None, limit=1)
+                    logs = qdeck_diagnostics.recent_acpi_events(
+                        minutes=None, limit=1 if self.record is None else 256)
                     if logs is not None:
-                        current = max((record for _, record, _ in logs), default=0)
-                        if self.record is not None and current > self.record:
+                        if self.record is not None and any(
+                                number == 13 and record > self.record for _, record, number in logs):
+                            # Desktop records this entire batch once, using the old cursor.
                             return "background"
+                        current, fresh = qdeck_diagnostics.new_acpi_events(logs, self.record)
+                        self.unexpected += len(fresh)
                         self.record = current
             try:
                 return events.get(timeout=5 if self.simulated else 3)

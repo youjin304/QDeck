@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -11,6 +12,7 @@ from qdeck_windows import KEY_BLOCK_ITEMS, QT_HOTKEY_ACTIONS, parse_hotkey
 
 
 CONFIG_VERSION = 6
+MIN_WRITE_GAP_S = 4.0
 
 
 # 2. 配置存储：JSON + 防抖原子写（“记忆功能”的根基）
@@ -46,7 +48,7 @@ DEFAULT_CONFIG: dict = {
         "poll_ms": 5000,
         "hysteresis_pct": 3,
         #: 写入最小间隔（秒）。EC 是慢速单片机，写太密会来不及响应。
-        "ec_write_min_gap_s": 2.5,
+        "ec_write_min_gap_s": MIN_WRITE_GAP_S,
         #: EC 故障保护（熔断）：多久窗口内出现几次事件 13 才交回自动控制。
         #: 默认阈值 4 —— 1~2 次/小时是这套架构的底噪，不该打断控制。
         "ec_fuse_enabled": True,
@@ -299,7 +301,7 @@ class ConfigStore:
                       "gpu_hysteresis", "hysteresis_floor"):
             c.pop(stale, None)
         d.setdefault("ui", {})["font_scale"] = max(0.6, min(2.0, float(d["ui"].get("font_scale", 1.0) or 1.0)))
-        d["ui"]["chart_minutes"] = max(2, min(120, int(d["ui"].get("chart_minutes", 10) or 10)))
+        d["ui"]["chart_minutes"] = max(2, min(60, int(d["ui"].get("chart_minutes", 10) or 10)))
         # 字体目录：只收字符串，路径有效性在 configured_fonts_dir() 里判断
         d["font_dir"] = str(d.get("font_dir", "") or "").strip()
         memory = d.get("mem")
@@ -391,6 +393,12 @@ class ConfigStore:
     def mode_curve(self, mode: str, which: str):
         return self.data["mode_curves"].get(mode, {}).get(which, [])
 
+    def fan_curve_snapshot(self):
+        """Read both channels under the same lock, then release it before sampling."""
+        with self.lock:
+            mode = self.get("current_mode", default="办公模式")
+            return curve_snapshot(self.mode_curve(mode, "cpu"), self.mode_curve(mode, "gpu"))
+
 
 # 3. 曲线插值（线性插值 + 越界夹紧）
 def curve_speed(points, temp: float) -> float:
@@ -409,6 +417,48 @@ def curve_speed(points, temp: float) -> float:
             span = (t1 - t0) or 1.0
             return float(s0 + (s1 - s0) * (temp - t0) / span)
     return float(pts[-1][1])
+
+
+def effective_write_gap(seconds):
+    """Older configs can store a shorter interval than the controller allows."""
+    try:
+        gap = float(seconds)
+    except (TypeError, ValueError, OverflowError):
+        return MIN_WRITE_GAP_S
+    return max(MIN_WRITE_GAP_S, gap)
+
+
+def curve_snapshot(cpu_curve, gpu_curve):
+    """Freeze mutable editor lists. An unusable pair cannot authorize either fan."""
+    try:
+        curves = tuple(tuple((float(x), float(y)) for x, y in points) for points in (cpu_curve, gpu_curve))
+        for points in curves:
+            if not 1 <= len(points) <= 256:
+                return (), ()
+            previous = 20
+            for x, y in points:
+                if not (previous <= x <= 110 and 0 <= y <= 100):
+                    return (), ()
+                previous = x
+        return curves
+    except (TypeError, ValueError, OverflowError):
+        return (), ()
+
+
+def fan_targets(curves, cpu, gpu, computed=None):
+    """Reuse native results only for the exact curve and temperature pair."""
+    cpu_curve, gpu_curve = curves
+    if not cpu_curve or not gpu_curve or cpu is None or gpu is None:
+        return None
+    if not math.isfinite(cpu) or not math.isfinite(gpu):
+        return None
+    if computed is not None and computed.curves == curves and computed.temperatures == (cpu, gpu):
+        targets = computed.targets
+    else:
+        # The mode may have changed during sampling, or a backup sensor supplied
+        # one of the readings only after the native frame was decoded.
+        targets = curve_speed(cpu_curve, cpu), curve_speed(gpu_curve, gpu)
+    return targets if all(0 <= value <= 100 for value in targets) else None
 
 
 def curve_eval(points, count: int = 60):

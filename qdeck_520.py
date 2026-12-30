@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-APP_VERSION = "5.37.1"
+APP_VERSION = "5.37.2"
 
 
 def arguments(argv):
@@ -65,7 +65,6 @@ import qdeck_cpu_pl1_test
 import qdeck_data
 import qdeck_diagnostics
 import qdeck_ec
-import qdeck_ec_trace
 import qdeck_hardware
 import qdeck_power
 import qdeck_sampling
@@ -242,6 +241,7 @@ class Window(QWidget):
         self.acpi_record_id = startup.record if existing else None
         self.acpi_last_timeout_at = None
         self.acpi_timeouts = 0
+        self.acpi_unexpected = getattr(startup, "unexpected", 0) if existing else 0
         self.seen_timeouts = 0
         self.notices = {}
         self.acpi_access = None
@@ -1298,23 +1298,51 @@ class Window(QWidget):
         if not self.ec.can_control:
             self.curve_notice("应用曲线", "EC 通道当前不可用。")
             return
-        if self.ec.native and not getattr(self.worker.sensors, "firmware_temperatures_ready", False):
+        worker = self.worker
+        sample = worker.latest
+
+        def firmware_ready():
+            return not self.ec.native or (sample.get("firmware_ready") and
+                                          getattr(worker.sensors, "firmware_temperatures_ready", False))
+
+        def fresh():
+            age = (datetime.now() - sample["time"]).total_seconds() if sample.get("time") else float("inf")
+            return 0 <= age <= max(5, 2 * self.cfg.get("control", "poll_ms") / 1000)
+
+        if not firmware_ready():
             self.curve_notice("应用曲线", "固件温度尚未就绪。")
             return
-        sample = self.worker.latest
-        age = (datetime.now() - sample["time"]).total_seconds() if sample.get("time") else float("inf")
-        if not sample.get("ok") or age > max(5, 2 * self.cfg.get("control", "poll_ms") / 1000):
+        if not sample.get("ok") or not fresh():
             self.curve_notice("应用曲线", "尚未取得有效的 CPU 和 GPU 温度，请稍后重试。")
             return
-        points = self.worker.curves()
-        speeds = [qdeck_config.curve_speed(curve, sample[chip]) for curve, chip in zip(points, ("cpu", "gpu"))]
+        curves = worker.curves()
+        speeds = qdeck_config.fan_targets(curves, sample.get("cpu"), sample.get("gpu"), sample.get("computed"))
+        if speeds is None:
+            self.curve_notice("应用曲线", "温度或风扇曲线无效，未下发。")
+            return
+
+        def submit():
+            if self.worker is not worker or not worker.running:
+                return None
+            if not worker.check_fan_safety():
+                return qdeck_ec.FanApplyResult.FAILED
+            # A pending manual job must not apply a stale target after a
+            # sensor failure, worker restart or curve edit while waiting for I/O.
+            if (self.worker is not worker or not worker.running or worker.latest is not sample
+                    or not firmware_ready() or not fresh() or worker.curves() != curves):
+                return None
+            return self.ec.apply_result(*speeds, force=True, source="manual")
+
         def completed(result):
-            if result is qdeck_ec.FanApplyResult.APPLIED:
+            if result is None:
+                self.curve_notice("应用曲线", "采样或曲线已变化，请重新应用。", warning=False)
+            elif result is qdeck_ec.FanApplyResult.APPLIED:
                 lang.put(self.feedback, "曲线已应用")
                 if not self.isVisible():
                     self.show_toast("风扇曲线已应用。")
             elif result is qdeck_ec.FanApplyResult.FAILED:
-                self.curve_notice("应用曲线", "下发失败。请在「数据与诊断」里查看运行日志。")
+                detail = getattr(self.ec, "control_notice", "") or "下发失败。请在「数据与诊断」里查看运行日志。"
+                self.curve_notice("应用曲线", detail)
             else:
                 message = {
                     qdeck_ec.FanApplyResult.UNCHANGED: "目标转速已下发，无需重复应用。",
@@ -1325,8 +1353,7 @@ class Window(QWidget):
                 if not self.isVisible():
                     self.show_toast(message)
 
-        self.run_io(lambda: self.ec.apply_result(*speeds, force=True, source="manual"), completed,
-                    failure_result=qdeck_ec.FanApplyResult.FAILED)
+        self.run_io(submit, completed, failure_result=qdeck_ec.FanApplyResult.FAILED)
 
     def curve_notice(self, title, text, *, warning=True):
         if self.isVisible():
@@ -1590,6 +1617,10 @@ class Window(QWidget):
             elif not self.ec.dry_run and not available:
                 status = "EC 暂不可用"
             detail = self.ec.probe_msg if self.ec.native and self.ec.last_probe_failure else self.worker.status
+            if getattr(self.ec, "control_notice", ""):
+                detail = self.ec.control_notice
+                if self.ec.restore_required and not self.fan_restore_pending:
+                    status = "风扇恢复未确认"
             latest = self.worker.latest
             if latest and not latest.get("ok"):
                 missing = [chip for chip in ("CPU", "GPU") if latest.get(chip.lower()) is None]
@@ -1597,6 +1628,8 @@ class Window(QWidget):
                     detail = "独显已禁用" + ("，CPU 温度暂无读数" if "CPU" in missing else "")
                 elif missing:
                     detail = f"{'、'.join(missing)} 温度暂无读数"
+            if following and getattr(self.ec, "fan_backend", None):
+                status += f"（{self.ec.fan_backend}）"
             lang.put(self.status, f"{status}  ·  {detail}")
             timestamp = self.worker.latest.get("time")
             lang.put(self.timestamp, f"最近采样  {timestamp:%H:%M:%S}" if timestamp else "")
@@ -1605,7 +1638,7 @@ class Window(QWidget):
         if self.quitting or self.ec_events.state() != QProcess.ProcessState.NotRunning:
             return
         limit = 1 if self.acpi_record_id is None else 256
-        program, *args = qdeck_diagnostics.acpi_event_command(timeouts_only=True, minutes=None, limit=limit)
+        program, *args = qdeck_diagnostics.acpi_event_command(minutes=None, limit=limit)
         self.ec_events.start(program, args)
         QTimer.singleShot(8000, self, self.cancel_ec_poll)
 
@@ -1633,21 +1666,14 @@ class Window(QWidget):
             self.mark_ec_log_unavailable(detail or f"wevtutil 退出码 {code}")
             return
         self.acpi_access = True
-        events = [(record, stamp) for stamp, record, number in qdeck_diagnostics.parse_acpi_events(output) if number == 13]
-        previous_id = self.acpi_record_id
-        self.acpi_record_id = max((record for record, _ in events), default=0)
-        # The first scan establishes a baseline. Record IDs follow log order across clock changes.
-        fresh = sorted((record, stamp) for record, stamp in events
-                       if previous_id is not None and record > previous_id)
-        if fresh:
+        self.acpi_record_id, fresh = qdeck_diagnostics.new_acpi_events(
+            qdeck_diagnostics.parse_acpi_events(output), self.acpi_record_id)
+        timeouts = [stamp for stamp, _, number in fresh if number == 13]
+        self.acpi_unexpected += len(fresh) - len(timeouts)
+        if timeouts:
             first = not self.acpi_timeouts
-            self.acpi_last_timeout_at = fresh[-1][1]
-            self.acpi_timeouts += len(fresh)
-            for record, stamp in fresh:
-                qdeck_data.Log.write(f"[ec] Windows ACPI 13 · {datetime.fromtimestamp(stamp):%Y-%m-%d %H:%M:%S}"
-                               f" · 记录 {record}")
-                for operation in qdeck_ec_trace.ec_activity.near(stamp)[-3:]:
-                    qdeck_data.Log.write(f"[ec] ACPI 13 记录 {record} · QDeck 同期操作 · {operation}")
+            self.acpi_last_timeout_at = timeouts[-1]
+            self.acpi_timeouts += len(timeouts)
             if first:
                 self.show_toast("Windows 记录了 EC 响应超时（ACPI 13）。详情见「EC 诊断」。", duration=6500)
         self.update_ec_notice()
@@ -1666,7 +1692,8 @@ class Window(QWidget):
             message = ("EC 保护 · 自动调度未确认" if result is False else "EC 保护已触发")
             if result is not None and not self.fuse_warned:
                 self.fuse_warned = True
-                text = ("QDeck 已停止写入，已确认恢复本机自动调度。" if result else
+                text = ("ACPI 13 已达到熔断阈值，已阻止曲线接管。" if getattr(self.worker, "ec_fuse_prevented", False) else
+                        "QDeck 已停止写入，已确认恢复本机自动调度。" if result else
                         "QDeck 已停止写入，恢复本机自动调度未确认。请查看「EC 诊断」。")
                 if self.isVisible():
                     alert = MessageDialog(self, "EC 保护已触发", text)
@@ -2140,6 +2167,8 @@ class Window(QWidget):
                     del self.theme_group
                 elif self.setting_key == "icon":
                     del self.icon_preview
+                elif self.setting_key == "sampling":
+                    self.pawnio_button = None
                 del self.setting_pages[self.setting_ids[self.setting_key]]
                 self.setting_content.removeWidget(previous)
                 previous.deleteLater()
@@ -2455,6 +2484,7 @@ class Window(QWidget):
     def fan_control_state(self):
         available = bool(self.ec and self.worker and self.worker.running and self.device_profile.has_fan_control
                          and not self.options.dry_run and not self.fan_restore_pending
+                         and not getattr(self, "pawnio_pending", False)
                          and not self.worker.latest.get("gpu_disabled")
                          and self.fan_restore_confirmed and self.ec.can_control)
         return available, available and not self.ec.dry_run
@@ -2481,6 +2511,8 @@ class Window(QWidget):
                 text = "正在检查风扇控制通道…"
             elif self.worker and self.worker.latest.get("gpu_disabled"):
                 text = "独显已禁用，缺少独显温度，双风扇曲线已暂停。"
+            elif getattr(self.ec, "pawnio", False) is True:
+                text = "PawnIO · 实验通道 · 跟随曲线" if following else self.ec.probe_msg
             elif available and self.device_profile.requires_session_arm:
                 text = "通道已就绪。每次启动后均可手动启用跟随曲线。"
             else:
@@ -2707,7 +2739,17 @@ class Window(QWidget):
                 MessageDialog.warning(self, "风扇调度", self.ec.probe_msg)
                 return
             title = "测试风扇接管" if self.device_profile.requires_session_arm else "接管风扇"
-            if MessageDialog.question(self, title, "允许 QDeck 按曲线控制风扇？",
+            prompt = "允许 QDeck 按曲线控制风扇？"
+            if getattr(self.ec, "pawnio", False) is True:
+                title = "测试 PawnIO 风扇调度"
+                prompt = ("本次通过 PawnIO 直接访问 EC，仍可能遇到 ACPI 超时。请保持接电并关闭其他风扇工具。"
+                          "仅在双路均为自动档时接管，目标下限 30%。通信中断时可能无法恢复自动调速。"
+                          "是否仅本次跟随曲线？")
+            elif getattr(self.device_profile, "trial_registers", False):
+                prompt = ("此机型依据第三方资料适配，尚未通过 QDeck 实机验证。曲线限制的是风扇上限，"
+                          "设得过低可能影响散热。仅在接电并确认双路自动调度后尝试接管。"
+                          "是否仅本次启用？")
+            if MessageDialog.question(self, title, prompt,
                                     defaultButton=MessageDialog.StandardButton.No) != MessageDialog.StandardButton.Yes:
                 return
         if not self.ec.set_session_follow(not dry) and not dry:
@@ -2716,7 +2758,8 @@ class Window(QWidget):
             return
         if not dry:
             self.cfg.set(True, "control", "write_enabled", save=False)
-        self.cfg.set(dry, "control", "dry_run")
+        # Experimental consent lives in the controller, never in saved startup settings.
+        self.cfg.set(dry or getattr(self.ec, "pawnio", False) is True, "control", "dry_run")
         if dry:
             self.fan_restore_pending = True
 
@@ -2921,13 +2964,14 @@ class Window(QWidget):
             control.editingFinished.connect(lambda: self.change_ec_setting(name, control.value()))
             return control
 
-        interval = bind("poll_ms", QSpinBox(minimum=500, maximum=10000, singleStep=250))
+        floor = self.device_profile.minimum_poll_ms
+        interval = bind("poll_ms", QSpinBox(minimum=floor, maximum=10000, singleStep=250))
         reset = button("机型默认", lambda: self.use_default_sampling(interval))
         reset.setToolTip(f"应用 {self.device_profile.default_poll_ms} 毫秒采样间隔")
         setting_row(sampling_rows, "采样间隔（毫秒）", interval, reset)
         setting_row(sampling_rows, "写入死区（%）", bind("hysteresis_pct", QSpinBox(minimum=0, maximum=20)))
-        setting_row(sampling_rows, "最小写入间隔（秒）", bind(
-            "ec_write_min_gap_s", QDoubleSpinBox(minimum=0.5, maximum=60, singleStep=0.5, decimals=1)), last=True)
+        gap = QDoubleSpinBox(minimum=qdeck_config.MIN_WRITE_GAP_S, maximum=60, singleStep=0.5, decimals=1)
+        setting_row(sampling_rows, "最小写入间隔（秒）", bind("ec_write_min_gap_s", gap), last=True)
         setting_row(protection_rows, "熔断事件阈值", bind("ec_fuse_count", QSpinBox(minimum=1, maximum=30)))
         setting_row(protection_rows, "熔断窗口（分钟）", bind("ec_fuse_window_min", QSpinBox(minimum=1, maximum=1440)))
         fuse = Switch()
@@ -2936,7 +2980,47 @@ class Window(QWidget):
         setting_row(protection_rows, "启用 EC 故障保护", fuse, last=True)
         box.addWidget(sampling)
         box.addWidget(protection)
+        if getattr(self.device_profile, "pawnio_eligible", False) is True:
+            backend, rows = card("风扇通信")
+            self.pawnio_button = button("本次使用 PawnIO", self.choose_pawnio)
+            self.pawnio_button.setEnabled(not self.options.sim and not self.options.dry_run
+                                          and not getattr(self, "pawnio_pending", False)
+                                          and getattr(self.ec, "pawnio", False) is not True)
+            setting_row(rows, "实验通道", self.pawnio_button, last=True)
+            hint = label("默认使用 ec-probe。仅在启动后尚未接管时可切换，需单独安装官方 PawnIO 驱动。"
+                         "重启后恢复默认通道。", "muted")
+            hint.setWordWrap(True)
+            rows.addWidget(hint)
+            box.addWidget(backend)
         return frame
+
+    def choose_pawnio(self):
+        if (self.quitting or self.options.dry_run or self.options.sim or self.fan_restore_pending
+                or getattr(self, "pawnio_pending", False) or not self.ec or not self.worker
+                or not self.worker.running or self.graphics_pending):
+            return
+        if not self.ec.dry_run or self.ec.restore_required or self.ec.write_count:
+            self.curve_notice("PawnIO", "请在新启动、尚未接管的只读会话中选择。")
+            return
+        if MessageDialog.question(self, "本次使用 PawnIO",
+                                  "将加载已安装的官方驱动和 EC 模块，保持只读监控。"
+                                  "本次不再使用 ec-probe。是否继续？",
+                                  defaultButton=MessageDialog.StandardButton.No) != MessageDialog.StandardButton.Yes:
+            return
+        self.pawnio_pending = True
+        self.pawnio_button.setEnabled(False)
+        self.update_device_controls()
+
+        def done(result):
+            self.pawnio_pending = False
+            ok, message = result
+            # The settings page may have been discarded or rebuilt during startup.
+            if self.pawnio_button is not None:
+                self.pawnio_button.setEnabled(not ok)
+            self.update_device_controls()
+            self.curve_notice("PawnIO", message, warning=not ok)
+
+        self.run_io(self.ec.select_pawnio, done, failure_result=(False, "无法启动 PawnIO 通信进程"))
 
     def use_default_sampling(self, control):
         interval = self.device_profile.default_poll_ms
@@ -2946,6 +3030,8 @@ class Window(QWidget):
     def change_ec_setting(self, key, value):
         previous = self.cfg.get("control", key)
         if previous != value:
+            if key == "poll_ms":
+                self.history.set_interval(value / 1000)
             self.cfg.set(value, "control", key)
             qdeck_data.Log.write(f"[ec] 设置 {key}: {previous} → {value} · {qdeck_ec.ec_timing_text(self.cfg)}")
 
@@ -3435,8 +3521,9 @@ class Window(QWidget):
             lang.put(self.feedback, f"已清理 {removed} 个日志" if removed else "没有可清理的日志")
 
     def memory_settings(self):
-        frame, box = card("QDeck 与采样进程合计")
+        frame, box = card("QDeck 常驻进程合计")
         self.process_memory = label("", "muted")
+        self.process_memory.setWordWrap(True)
         box.addWidget(self.process_memory)
         self.refresh_process_memory()
         row(box, button("刷新", self.refresh_process_memory),
@@ -3455,13 +3542,14 @@ class Window(QWidget):
 
     def refresh_process_memory(self):
         try:
-            main, worker, _ = qdeck_diagnostics.memory_breakdown_mb()
+            main, worker, fans = qdeck_diagnostics.working_sets_mb(getattr(self.ec, "fan_process", None))
         except OSError:
             lang.put(self.process_memory, "暂时无法读取进程占用")
             return
-        lang.put(self.process_memory, f"物理工作集  {main + worker:.1f} MiB\n"
-                                    f"主进程  {main:.1f} MiB  ·  采样进程  {worker:.1f} MiB\n"
-                                    "只统计驻留内存，不含换出页。进程间共享页可能重复计数。")
+        extra = f"  ·  PawnIO 通信进程  {fans:.1f} MiB" if fans else ""
+        lang.put(self.process_memory, f"物理工作集  {main + worker + fans:.1f} MiB\n"
+                                    f"主进程  {main:.1f} MiB  ·  采样进程  {worker:.1f} MiB{extra}\n"
+                                    "不含短时工具和换出页。进程间共享页可能重复计数。")
 
     def trim_memory_now(self):
         def completed(result):
@@ -3492,13 +3580,15 @@ class Window(QWidget):
         elif self.acpi_access is None:
             os_status = "等待检查 Windows 事件日志"
         else:
-            os_status = f"ACPI 13 超时 · 本次监测 {self.acpi_timeouts} 次"
+            os_status = (f"本次监测 · ACPI 13 超时 {self.acpi_timeouts} 次"
+                         f" · ACPI 15 非预期数据 {self.acpi_unexpected} 次")
         if self.acpi_last_timeout_at is not None:
             recent = datetime.fromtimestamp(self.acpi_last_timeout_at)
-            os_status += f" · 最近 {recent:%Y-%m-%d %H:%M:%S}"
+            os_status += f" · 最近超时 {recent:%Y-%m-%d %H:%M:%S}"
         lines = [os_status]
         if self.ec:
-            lines.append(f"EC 工具 · 读取失败 {self.ec.read_fail_count} 次，写入失败 {self.ec.fail_count} 次，"
+            backend = getattr(self.ec, "fan_backend", "EC 工具")
+            lines.append(f"{backend} · 读取失败 {self.ec.read_fail_count} 次，写入失败 {self.ec.fail_count} 次，"
                          f"读回确认异常 {self.ec.confirm_fail_count} 次")
             if self.ec.last_fan_check and self.ec.last_fan_check not in self.ec.probe_msg:
                 lines.append(self.ec.last_fan_check)
@@ -3510,8 +3600,7 @@ class Window(QWidget):
                     lines.append(self.ec.probe_msg)
                 lines.append(f"{stamp:%m-%d %H:%M:%S}  {operation} {reg} · {source} · {detail}")
         if getattr(self.worker, "ec_fused", False):
-            result = getattr(self.worker, "ec_fuse_result", None)
-            state = "恢复未确认" if result is False else "已恢复自动调度" if result else "正在交还控制权"
+            state = qdeck_diagnostics.ec_fuse_state(self.worker)
             lines.append(f"EC 保护 · {state}")
         text = "\n".join(lines)
         for summary in summaries:
@@ -3588,7 +3677,8 @@ def benchmark(window, report):
     def sample():
         nonlocal state, visited
         elapsed = time.monotonic() - began
-        for key, value in qdeck_diagnostics.process_memory_counts().items():
+        fan_process = getattr(window.ec, "fan_process", None)
+        for key, value in qdeck_diagnostics.process_memory_counts(fan_process).items():
             results[state][key] = max(results[state].get(key, 0), value)
         if elapsed >= 8 and not visited:
             visited = True
@@ -3609,6 +3699,7 @@ def benchmark(window, report):
             return
         timer.stop()
         payload = {"version": APP_VERSION, "limit_bytes": 100_000_000, "peaks_bytes": results,
+                   "light_gpu": bool(window.worker and window.worker.latest.get("light_gpu")),
                    "tray_available": window.tray is not None,
                    "sample_ok": bool(window.worker and window.worker.latest.get("ok")),
                    "sensor": window.worker.status if window.worker else "未初始化"}

@@ -51,6 +51,8 @@ QUANTA_CHASSIS_BY_BOARD = {
     "NL5": "广达 NL5",
     "NLZD": "广达 NLZD",
     "NLZE": "广达 NLZE",
+    "NLZF": "广达 NLZF",
+    "NLYA": "广达 NLYA",
     "NLY": "广达 NLY",
 }
 
@@ -90,6 +92,15 @@ class DeviceProfile:
     probe_firmware_identity: bool = False
     register_firmware_identity: tuple[int, int] | None = None
     oem: OemCapabilities | None = None
+    # Third-party observations only. Never take over on the strength of a saved config.
+    trial_registers: bool = False
+
+    @property
+    def minimum_poll_ms(self) -> int:
+        # Older register profiles allowed 4 s even before the 911X default changed.
+        if self.fan_register_control:
+            return 4000
+        return self.default_poll_ms if self.uses_native_wmi or self.has_fan_control else 500
 
     @property
     def uses_native_wmi(self) -> bool:
@@ -108,14 +119,24 @@ class DeviceProfile:
         return GmWmiSensors.CODE_FAN in self.firmware_writes
 
     @property
+    def pawnio_eligible(self) -> bool:
+        return (self.fan_register_control and not self.trial_registers and not self.uses_native_fan_control
+                and self.oem is not None and self.oem.sku in (0x30, 0x31) and self.oem.protocol == 0x010D
+                and self.name in ("雷神 911X · NLXB", "神舟 S8 · QNLXS"))
+
+    @property
     def requires_session_arm(self) -> bool:
-        return self.uses_native_fan_control
+        return self.uses_native_fan_control or self.trial_registers
 
     def chassis_match(self, model: str, native=None, *, manufacturer="") -> tuple[str, str]:
         """Return the chassis label and the evidence used to select it."""
         model = "".join(model.upper().split())
         sku, protocol = firmware_identity_text(native)
         firmware_evidence = f"固件 SKU {sku}、协议 {protocol}" if sku and protocol else ""
+        if self.trial_registers:
+            if not self.oem:
+                return "", f"{self.name} · 等待固件身份校验"
+            return "广达 NLX", f"{self.name} · {firmware_evidence} · 第三方风扇档案"
         if self.oem:
             info = self.oem
             return f"广达 {info.family}", (
@@ -146,6 +167,8 @@ class DeviceProfile:
 
     @property
     def status(self) -> str:
+        if self.trial_registers:
+            return "双风扇上限 · 实验性 · 需本次手动接管" if self.fan_register_control else "等待固件身份校验"
         if self.oem and not self.fan_register_control:
             return "原厂自定义风扇 · 启动时核对固件" if self.oem.custom_fan else "固件监控 · 风扇由本机调度"
         if self.fan_register_control:
@@ -163,28 +186,42 @@ class DeviceProfile:
         return "当前机型与固件组合尚未验证，仅使用系统监控"
 
 
-def _nlx_fan_profile(name, board, register_identity=None) -> DeviceProfile:
+def _nlx_fan_profile(name, board, register_identity=None, *, default_poll_ms=4000) -> DeviceProfile:
     gm = GmWmiSensors
-    return DeviceProfile(name, board, default_poll_ms=4000,
+    return DeviceProfile(name, board, default_poll_ms=default_poll_ms,
                          firmware_reads=frozenset({gm.CODE_TEMP, gm.CODE_SUPPORT, gm.CODE_MODE}),
                          firmware_writes=frozenset({gm.CODE_MODE}), fan_register_control=True,
                          probe_firmware_identity=register_identity is not None,
                          register_firmware_identity=register_identity)
 
 
-def match_device_profile(vendor, model, board, bios, ec) -> DeviceProfile:
+def _trial_nlx(name, board):
+    # Discovery can only request identity. The confirmed profile is built below.
+    return DeviceProfile(name, board, firmware_reads=frozenset({GmWmiSensors.CODE_SUPPORT}),
+                         register_firmware_identity=(0x30, 0x010D),
+                         probe_firmware_identity=True, trial_registers=True)
+
+
+def match_device_profile(vendor, model, board, bios, ec, *, cpu="", graphics="") -> DeviceProfile:
     vendor, model, board, bios, ec = (str(value or "").strip().upper()
                                      for value in (vendor, model, board, bios, ec))
     gm = GmWmiSensors
     reads = frozenset({gm.CODE_TEMP, gm.CODE_SUPPORT})
+    if (vendor == "COLORFUL" and model == "G15 24" and bios == "DQ121"
+            and re.search(r"\b13620H\b", cpu, re.I)):
+        return _trial_nlx("七彩虹 隐星 G15 24 · DQ121", board)
     if model == "QNLXS":
+        if (vendor in {"HASEE", "HASEE COMPUTER", "神舟"} and bios == "SQ131"
+                and re.search(r"\b12650H\b", cpu, re.I)
+                and re.search(r"\bRTX\s+4060\b", graphics, re.I)):
+            return _trial_nlx("神舟 QNLXS · SQ131", board)
         if (bios, ec) == ("SP122", "5.27"):
             return _nlx_fan_profile("神舟 S8 · QNLXS", board, (0x30, 0x010D))
         return DeviceProfile("广达 QNLXS", board, default_poll_ms=4000, firmware_reads=reads,
                              probe_firmware_identity=True)
     if vendor in {"THUNDEROBOT", "雷神"} and model == "911X" and board == "NLXB":
         if bios == "TP122" and ec == "5.27":
-            return _nlx_fan_profile("雷神 911X · NLXB", board)
+            return _nlx_fan_profile("雷神 911X · NLXB", board, default_poll_ms=5000)
         return DeviceProfile("雷神 911X · NLXB", board)
     if board in {"NLXB", "NL5", "NLZD"} or _nl5_retail_alias(vendor, model, board):
         return DeviceProfile(f"广达 {board}" if board in QUANTA_CHASSIS_BY_BOARD else "广达 NL5 候选",
@@ -201,6 +238,13 @@ def firmware_profile(base, sku, protocol, brand):
     gm = GmWmiSensors
     if info is None:
         return DeviceProfile("未识别固件", base.board)
+    if base.trial_registers and not info.custom_fan:
+        if brand == "casper" or base.register_firmware_identity != (sku, protocol):
+            return DeviceProfile("固件身份不符 · 仅监控", base.board,
+                                 firmware_reads=frozenset({gm.CODE_TEMP, gm.CODE_SUPPORT}),
+                                 probe_firmware_identity=True, oem=info)
+        return replace(base, oem=info, fan_register_control=True, native_skus=frozenset({sku}),
+                       firmware_reads=frozenset({gm.CODE_TEMP, gm.CODE_SUPPORT}))
     if (base.fan_register_control and not info.custom_fan and brand != "casper"
             and sku in (0x30, 0x31) and protocol == 0x010D
             and base.register_firmware_identity in (None, (sku, protocol))):
@@ -208,7 +252,7 @@ def firmware_profile(base, sku, protocol, brand):
 
     # Explicitly exclude the NLXB / QNLXS keyboard bus even if firmware
     # advertises a backlit keyboard. This chassis has a known input failure.
-    zones = () if base.board == "NLXB" or base.fan_register_control or "QNLXS" in base.name else info.zones
+    zones = () if base.board == "NLXB" or base.fan_register_control or base.trial_registers or "QNLXS" in base.name else info.zones
     reads = {gm.CODE_SUPPORT, gm.CODE_TEMP}
     writes = set()
     if info.custom_fan:
@@ -229,7 +273,12 @@ def firmware_profile(base, sku, protocol, brand):
 @lru_cache(maxsize=1)
 def _smbios_profile():
     firmware = smbios_bios_ec()
-    return match_device_profile(*system_identity(), firmware.get("version"), firmware.get("ec"))
+    identity = system_identity()
+    bios = firmware.get("version")
+    cpu, graphics = "", []
+    if str(bios).strip().upper() in {"SQ131", "DQ121"}:
+        cpu, graphics = diagnostic_hardware()
+    return match_device_profile(*identity, bios, firmware.get("ec"), cpu=cpu, graphics=" ".join(graphics))
 
 
 _session_profile = None
@@ -382,7 +431,7 @@ class NullSensors:
     name = "无传感器"
     available = False
 
-    def read_frame(self):
+    def read_frame(self, curves=None):
         return Sample()
 
     def read(self):
@@ -401,8 +450,8 @@ class LHMSensors:
         self.monitor.request("open board" if read_motherboard else "open storage")
         self.extra = {}
 
-    def read_frame(self):
-        frame = self.monitor.thermal("lhm")
+    def read_frame(self, curves=None):
+        frame = self.monitor.thermal("lhm", curves)
         self.extra = {key: value for key, value in (
             ("mb", frame.Board), ("sb", frame.Bridge), ("ssd", frame.Ssd)) if value is not None}
         return frame
@@ -422,8 +471,8 @@ class SimSensors:
     def __init__(self):
         self.simulator = sampler()
 
-    def read_frame(self):
-        return self.simulator.thermal("simulate")
+    def read_frame(self, curves=None):
+        return self.simulator.thermal("simulate", curves)
 
     def read(self):
         frame = self.read_frame()
@@ -649,7 +698,7 @@ class GmWmiSensors:
         return group == self.SET and int.from_bytes(bytes(frame[2:4]), "little") == code
 
     # ---------- 对外 ----------
-    def read_frame(self):
+    def read_frame(self, curves=None):
         buf = self._smi(self.CODE_TEMP)
         native = self.profile.uses_native_wmi
         if native and not self._native_reply(
@@ -665,7 +714,7 @@ class GmWmiSensors:
             if not self._native_reply(self.CODE_SYSTMP, system, require_echo=True):
                 system = None
         reader = getattr(self, "_reader", None) or sampler()
-        return reader.decode(buf, system)
+        return reader.decode(buf, system, curves)
 
     def read_all(self):
         frame = self.read_frame()
@@ -707,9 +756,9 @@ class SensorsProxy:
     def read(self):
         return self.read_sample()[0]
 
-    def read_frame(self):
+    def read_frame(self, curves=None):
         if self.primary is not None and self.primary.available:
-            frame = self.primary.read_frame()
+            frame = self.primary.read_frame(curves)
         else:
             frame = Sample()
         # A disabled adapter may still have a stale EC reading. Never feed it
@@ -717,6 +766,7 @@ class SensorsProxy:
         frame.GpuDisabled = nvidia_disabled()
         if frame.GpuDisabled:
             frame.Gpu = None
+            frame.Computed = None
             frame.FirmwareReady = False
         self.firmware_temperatures_ready = frame.FirmwareReady
         if frame.FirmwareReady or (frame.GpuDisabled and frame.Cpu is not None):
@@ -724,7 +774,12 @@ class SensorsProxy:
         if self._fallback_factory is not None:
             self.fallback = self._fallback_factory()
             self._fallback_factory = None
-        frame.fill_missing(self.fallback.read_frame())
+        # Mixed-source readings need a fresh calculation after merging.
+        complete_backup = frame.Cpu is None and frame.Gpu is None and not frame.GpuDisabled
+        backup = self.fallback.read_frame(curves if complete_backup else None)
+        frame.fill_missing(backup)
+        if complete_backup:
+            frame.Computed = backup.Computed
         return frame
 
     def read_sample(self):

@@ -46,6 +46,56 @@ class FanControlUiTests(unittest.TestCase):
         )
         self.window.worker = SimpleNamespace(running=True, status="firmware", latest={})
 
+    def test_pending_pawnio_can_finish_after_settings_panel_is_discarded(self):
+        self.start_monitor(dry_run=True)
+        w = self.window
+        w.ec.write_count = 0
+        w.ec.select_pawnio = Mock()
+        w.pawnio_button = Mock()
+        w.run_io = Mock()
+        w.curve_notice = Mock()
+        with patch.object(MessageDialog, "question", return_value=MessageDialog.StandardButton.Yes):
+            w.choose_pawnio()
+        self.assertTrue(w.pawnio_pending)
+        w.pawnio_button = None
+        w.run_io.call_args.args[1]((False, "unavailable"))
+        self.assertFalse(w.pawnio_pending)
+        w.curve_notice.assert_called_once_with("PawnIO", "unavailable", warning=True)
+
+    def test_pawnio_is_opt_in_and_never_saves_follow(self):
+        self.start_monitor(dry_run=True)
+        w = self.window
+        w.device_profile.pawnio_eligible = True
+        w.device_profile.minimum_poll_ms = 4000
+        w.device_profile.default_poll_ms = 5000
+        w.ec.write_count = 0
+        w.ec.pawnio = False
+        w.ec.set_session_follow = Mock(return_value=True)
+        w.cfg.get.side_effect = lambda _, key: {"poll_ms": 5000, "ec_write_min_gap_s": 4}.get(key, 1)
+        page = w.timing_settings()
+        controls = w.control_settings()
+        w.curve_notice = Mock()
+        w.run_io = Mock(side_effect=lambda work, done, **kwargs: done(work()))
+
+        def select():
+            w.ec.pawnio = True
+            return True, "ready"
+
+        w.ec.select_pawnio = Mock(side_effect=select)
+        with patch.object(MessageDialog, "question", return_value=MessageDialog.StandardButton.No):
+            w.pawnio_button.click()
+            w.ec.select_pawnio.assert_not_called()
+        with patch.object(MessageDialog, "question", return_value=MessageDialog.StandardButton.Yes):
+            w.pawnio_button.click()
+            w.ec.select_pawnio.assert_called_once()
+            self.assertFalse(w.pawnio_button.isEnabled())
+            w.ec.set_session_follow.assert_not_called()
+            w.change_mode(False)
+        w.ec.set_session_follow.assert_called_once_with(True)
+        w.cfg.set.assert_any_call(True, "control", "dry_run")
+        controls.deleteLater()
+        page.deleteLater()
+
     def test_live_rpm_distinguishes_zero_missing_and_third_fan(self):
         w = self.window
         w.fan_readings = {"cpu": QLabel(), "gpu": QLabel()}
@@ -88,6 +138,15 @@ class FanControlUiTests(unittest.TestCase):
         w.history.add(40, 37, None, None)
         w.charts(10)
         self.assertEqual(w.history_fans.empty_text, "这段时间未读取到风扇转速")
+
+    def test_curve_notice_shows_pause_and_unconfirmed_restore(self):
+        self.start_monitor(dry_run=True)
+        self.window.ec.control_notice = "ec-probe 无法确认 0% 目标，请调整曲线。"
+        self.window.update_status()
+        self.assertIn("0%", self.window.status.text())
+        self.window.ec.restore_required = True
+        self.window.update_status()
+        self.assertTrue(self.window.status.text().startswith("风扇恢复未确认"))
 
     def test_control_page_switches_to_live_follow_state_after_startup(self):
         page = self.window.control_settings()

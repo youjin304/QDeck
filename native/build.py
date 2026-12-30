@@ -29,6 +29,13 @@ def _compile(target, sources, references, force, *, kind="exe", icon=None, defin
     return target
 
 
+def build_fan_host(output_dir, *, force=False):
+    native = Path(__file__).resolve().parent
+    files = ["FanExchange.cs", "FanProtocol.cs", "PawnIoFanLink.cs", "PawnIoModule.cs", "PawnIoSession.cs", "PawnIoHost.cs"]
+    return _compile(Path(output_dir) / "QDeck.Fans.exe", [native / name for name in files],
+                    ["System.Windows.Forms.dll"], force, kind="winexe")
+
+
 def build_mux(output_dir, *, force=False):
     metadata = Path(os.environ["SystemRoot"]) / "System32/WinMetadata"
     references = ["System.Runtime.dll", "System.Web.Extensions.dll"]
@@ -81,7 +88,7 @@ def build_keyboard_setup(output_dir, *, force=False):
 def build_sampling(output_dir, *, force=False):
     native = Path(__file__).resolve().parent
     sources = [native / name for name in ("Sampling.cs", "CpuMetrics.cs", "GpuMetrics.cs", "HardwareMonitor.cs", "Chipset.cs",
-                                          "SamplingHost.cs", "PeripheralShortcuts.cs", "Keyboards.cs", "KeyboardFilter.cs", "StartupTray.cs", "FirmwareReader.cs",
+                                          "SamplingHost.cs", "SamplingCurves.cs", "FanCurve.cs", "PeripheralShortcuts.cs", "Keyboards.cs", "KeyboardFilter.cs", "StartupTray.cs", "FirmwareReader.cs",
                                           "DisplaySwitch.cs", "WindowsDisplayIo.cs")]
     sources.extend(keyboard_session_sources())
     sources.extend(ps2_metadata_sources())
@@ -148,7 +155,7 @@ def build_monitor(output_dir, *, force=False):
     native = Path(__file__).resolve().parent
     sources = [native / name for name in ("Sampling.cs", "CpuMetrics.cs", "GpuMetrics.cs",
                                           "StartupTray.cs", "Monitor.cs", "MonitorView.cs", "FanView.cs",
-                                          "FanConfig.cs", "FanEditor.cs")]
+                                          "FanCurve.cs", "FanConfig.cs", "FanEditor.cs")]
     sources.append(_desktop_style(native, output_dir))
     icon = native.parent / "data/qdeck-shell.ico"
     return _compile(Path(output_dir) / "QDeck.Monitor.exe", sources,

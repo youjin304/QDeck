@@ -56,10 +56,15 @@ namespace QDeck.Sampling
             return string.Join(" ", Array.ConvertAll(values, value => Convert.ToString(value, CultureInfo.InvariantCulture)));
         }
 
-        private static string Thermal(Sample frame)
+        private readonly SamplingCurves curves = new SamplingCurves();
+
+        private string Thermal(Sample frame, string[] args, int required)
         {
-            return Fields(frame.Cpu, frame.Gpu, frame.CpuFan, frame.GpuFan, frame.SystemFan,
-                               frame.Ssd, frame.Board, frame.Bridge);
+            var data = Fields(frame.Cpu, frame.Gpu, frame.CpuFan, frame.GpuFan, frame.SystemFan,
+                              frame.Ssd, frame.Board, frame.Bridge);
+            if (args.Length == required) return data;
+            if (args.Length != required + 1) throw new FormatException();
+            return data + " " + curves.Evaluate(args[required], frame);
         }
 
         private static string Metrics(Sample frame)
@@ -181,9 +186,9 @@ namespace QDeck.Sampling
                 case "touchpad":
                     return simulated ? "off" : TouchpadState();
                 case "simulate":
-                    return Thermal(simulator.Read());
+                    return Thermal(simulator.Read(), args, 1);
                 case "decode":
-                    return Thermal(Sample.Decode(Buffer(args[1]), Buffer(args[2])));
+                    return Thermal(Sample.Decode(Buffer(args[1]), Buffer(args[2])), args, 3);
                 case "metrics":
                     if (warmupSamples < 3)
                     {
@@ -227,7 +232,7 @@ namespace QDeck.Sampling
                         monitor = new HardwareMonitor(args[1] == "board");
                     return "ready";
                 case "lhm":
-                    return Thermal(monitor.Read());
+                    return Thermal(monitor.Read(), args, 1);
                 case "close":
                     CloseHardware();
                     return "";

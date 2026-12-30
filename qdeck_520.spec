@@ -4,7 +4,7 @@ import os
 import re
 
 from PyInstaller.utils.win32 import versioninfo
-from native.build import build_mux, build_sampling, build_keyboard_guard, build_keyboard_setup
+from native.build import build_mux, build_sampling, build_keyboard_guard, build_keyboard_setup, build_fan_host
 from qdeck_probe_files import PROBE_ASSEMBLIES, PROBE_PLUGINS
 from qdeck_updates import version_parts
 
@@ -33,6 +33,17 @@ resources.append((str(build_keyboard_setup(Path(workpath) / "native", force=True
 resources.append((str(build_keyboard_guard(Path(workpath) / "native", force=True)), "data"))
 resources.append((str(build_sampling(Path(workpath) / "native", force=True)), "data"))
 probe_assets = root / "build_setup"
+pawn = probe_assets / "pawnio"
+if pawn.is_dir():
+    import runpy
+    module_info = runpy.run_path(str(root / "tools/prepare_pawnio.py"))
+    verify = module_info["verify"]
+    verify(pawn / "LpcACPIEC.bin", module_info["MODULE_SHA"])
+    verify(pawn / "source.zip", module_info["ARCHIVES"]["source"][1])
+    verify(pawn / "COPYING", "1e7e6bae5a5bde32f1ae5a7c37a082d1ab03cf89354f7f936ac40be9e39a6531")
+    resources.append((str(build_fan_host(Path(workpath) / "native", force=True)), "data"))
+    resources.append((str(pawn / "LpcACPIEC.bin"), "data"))
+    resources.extend((str(pawn / name), "licenses/PawnIO.Modules") for name in ("COPYING", "source.zip"))
 resources.extend((str(probe_assets / name), "data") for name in ("ec-probe.exe", *PROBE_ASSEMBLIES)
                  if name != "nbfc.exe")
 resources.extend((str(probe_assets / name), "data/Plugins") for name in PROBE_PLUGINS)

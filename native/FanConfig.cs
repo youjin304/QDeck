@@ -10,12 +10,6 @@ using Map = System.Collections.Generic.Dictionary<string, object>;
 
 namespace QDeck.Desktop
 {
-    internal struct Knot
-    {
-        public readonly double X, Y;
-        public Knot(double x, double y) { X = x; Y = y; }
-    }
-
     internal sealed class FanConfig
     {
         internal const int Custom = 3;
