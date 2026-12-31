@@ -42,7 +42,10 @@ namespace QDeck.Fans
             previous = id;
             var reply = request(channel, reading ? (byte?)null : target, stop);
             string value = reply.Value.HasValue ? reply.Value.Value.ToString(CultureInfo.InvariantCulture) : "-";
-            return fields[0] + " " + fields[1] + " " + reply.Status + " " + value +
+            string status = reply.Status.ToString();
+            if (reading && reply.Status == ExchangeStatus.Timeout && reply.TimeoutDetail != null)
+                status += ":" + reply.TimeoutDetail;
+            return fields[0] + " " + fields[1] + " " + status + " " + value +
                 (reply.MayHaveWritten ? " 1" : " 0");
         }
     }

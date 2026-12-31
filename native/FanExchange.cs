@@ -26,12 +26,15 @@ namespace QDeck.Fans
         internal readonly byte? Value;
         // The final write may have reached the device even when the call failed.
         internal readonly bool MayHaveWritten;
+        internal readonly string TimeoutDetail;
 
-        internal ExchangeResult(ExchangeStatus status, byte? value = null, bool mayHaveWritten = false)
+        internal ExchangeResult(ExchangeStatus status, byte? value = null, bool mayHaveWritten = false,
+                                string timeoutDetail = null)
         {
             Status = status;
             Value = value;
             MayHaveWritten = mayHaveWritten;
+            TimeoutDetail = timeoutDetail;
         }
     }
 
@@ -84,23 +87,26 @@ namespace QDeck.Fans
         // output byte while waiting to start another command.
         enum Phase { Start, Input, Receive }
 
-        ExchangeStatus? Wait(Phase phase, CancellationToken stop)
+        ExchangeResult? Wait(Phase phase, CancellationToken stop)
         {
+            LinkStatus status = LinkStatus.Clear;
             for (int i = 0; i < pollLimit; ++i)
             {
-                if (stop.IsCancellationRequested) return ExchangeStatus.Cancelled;
+                if (stop.IsCancellationRequested) return new ExchangeResult(ExchangeStatus.Cancelled);
                 if (yieldWhilePolling && i > 0) Thread.Sleep(1);
-                var status = link.ReadStatus();
-                if ((status & (LinkStatus.Error | LinkStatus.Missing)) != 0) return ExchangeStatus.IoError;
-                if (stop.IsCancellationRequested) return ExchangeStatus.Cancelled;
+                status = link.ReadStatus();
+                if ((status & (LinkStatus.Error | LinkStatus.Missing)) != 0) return new ExchangeResult(ExchangeStatus.IoError);
+                if (stop.IsCancellationRequested) return new ExchangeResult(ExchangeStatus.Cancelled);
                 // Yield before issuing any command. Do not query or clear OS events.
                 if (phase == Phase.Start && (status & LinkStatus.SystemPending) != 0)
-                    return ExchangeStatus.Busy;
+                    return new ExchangeResult(ExchangeStatus.Busy);
                 bool ready = (status & LinkStatus.OutputReady) != 0;
-                if (phase != Phase.Receive && ready) return ExchangeStatus.UnexpectedOutput;
+                if (phase != Phase.Receive && ready) return new ExchangeResult(ExchangeStatus.UnexpectedOutput);
                 if ((status & LinkStatus.InputBusy) == 0 && (phase != Phase.Receive || ready)) return null;
             }
-            return ExchangeStatus.Timeout;
+            // Reuse the final poll. Never access the EC just to collect diagnostics.
+            return new ExchangeResult(ExchangeStatus.Timeout, timeoutDetail: string.Format(
+                System.Globalization.CultureInfo.InvariantCulture, "{0}:{1}:{2}", phase, pollLimit, (int)status));
         }
 
         // Only after the data-port write returned success. A single empty
@@ -150,18 +156,18 @@ namespace QDeck.Fans
                     return new ExchangeResult(ExchangeStatus.Unresolved);
 
                 var error = Wait(Phase.Start, stop);
-                if (error.HasValue) return new ExchangeResult(error.Value);
+                if (error.HasValue) return error.Value;
 
                 // A partial command on either channel affects the same shared link.
                 interrupted = true;
                 if (!link.TryStart(target.HasValue)) return new ExchangeResult(ExchangeStatus.IoError);
                 error = Wait(Phase.Input, stop);
-                if (error.HasValue) return new ExchangeResult(error.Value);
+                if (error.HasValue) return error.Value;
                 if (!link.TrySelect(channel)) return new ExchangeResult(ExchangeStatus.IoError);
                 // After selecting a read address, only the response remains.
                 // Finish that bounded receive and discard it if the caller cancelled.
                 error = target.HasValue ? Wait(Phase.Input, stop) : Wait(Phase.Receive, CancellationToken.None);
-                if (error.HasValue) return new ExchangeResult(error.Value);
+                if (error.HasValue) return error.Value;
 
                 if (target.HasValue)
                 {
@@ -184,7 +190,7 @@ namespace QDeck.Fans
             }
             catch (TimeoutException)
             {
-                return new ExchangeResult(ExchangeStatus.Timeout, mayHaveWritten: submitted);
+                return new ExchangeResult(ExchangeStatus.Timeout, mayHaveWritten: submitted, timeoutDetail: "Exception");
             }
             finally
             {

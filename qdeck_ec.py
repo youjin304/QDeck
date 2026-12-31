@@ -214,12 +214,15 @@ class ECController:
             return False, reason
         for reg in (self.REG_CPU, self.REG_GPU):
             reading = self._read_fan(reg, "接管检查", cancel_on_pause=cancel_on_pause)
-            if require_auto and reading.value != 255:
-                return False, f"未确认风扇 {reg} 处于自动调度，仅监控"
+            if reading.status == "Timeout":
+                phase = f"（{reading.detail.split(' · ')[0]}）" if reading.detail else ""
+                return False, f"风扇 {reg} 接管前读取超时{phase}，仅监控"
             if reading.status == "AmbiguousZero":
                 return False, f"风扇 {reg} 读回零，ec-probe 无法区分真实零值与通信失败，仅监控"
             if reading.status != "Read":
                 return False, f"风扇寄存器 {reg} 读回未通过，仅监控"
+            if require_auto and reading.value != 255:
+                return False, f"未确认风扇 {reg} 处于自动调度，仅监控"
             if reg == self.REG_CPU:
                 self.probe_value = str(reading.value)
         return True, "双风扇读回正常"
@@ -868,7 +871,7 @@ class ECController:
             with ec_activity.track(f"{action} · {source}", backend=backend, verb=verb) as op:
                 reply = self._exchange.exchange(channel, target, timeout=timeout, cancel_on_pause=cancel_on_pause)
                 self._write_attempted |= reply.may_have_written
-                op.result = reply.status
+                op.result = reply.diagnostic
             if reply.status == "WaitCancelled":
                 raise _ApplyCancelled
             return reply
@@ -877,7 +880,7 @@ class ECController:
         if self._exchange is not None:
             reply = self._exchange_fan(reg, source, timeout, cancel_on_pause=cancel_on_pause)
             if reply.status != "Read":
-                self._record_probe_failure("读取", reg, source, reply.status)
+                self._record_probe_failure("读取", reg, source, reply.diagnostic)
             return reply
         raw = self._read_reg_verified(reg, source=source, timeout=timeout)
         if ec_is_auto(raw):

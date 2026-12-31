@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from native.build import _compile
 from qdeck_ec import ControlWorker, ECController, FanApplyResult
-from qdeck_fan_exchange import FanExchangeClient, FanReply
+from qdeck_fan_exchange import FanExchangeClient, FanReply, _decode
 from qdeck_hardware import firmware_profile, match_device_profile
 
 
@@ -242,10 +242,54 @@ class FanIpcTests(unittest.TestCase):
         self.assertEqual(self.client.late_replies, 0)
         self.assertTrue(self.client.connected)
 
+    @patch("qdeck_ec.ac_line_status", return_value=1)
+    def test_pawnio_preflight_timeout_stages_stop_after_cpu(self, _ac):
+        for stage, reason in (("start", "等待发送读命令"), ("input", "等待发送寄存器地址"),
+                              ("receive", "等待 EC 返回数据"), ("exception", "底层调用抛出超时异常")):
+            with self.subTest(stage=stage):
+                ec = self.controller("timeout-" + stage)
+                ec.pawnio = ec.session_armed = True
+                self.assertIs(ec.apply_result(55, 60), FanApplyResult.FAILED)
+                self.assertIn("读取超时", ec.control_notice)
+                self.assertIn(reason, ec.control_notice)
+                self.assertNotIn("处于自动调度", ec.control_notice)
+                self.assertEqual(ec.read_fail_count, 1)
+                self.assertFalse(ec.restore_required)
+                self.assertTrue(ec.dry_run)
+                # A latched stop rejects even a new request before entering _apply_locked.
+                self.assertIs(ec.apply_result(55, 60), FanApplyResult.FAILED)
+                self.assertEqual(len(self.calls), 1)
+                channel, target, reply = self.calls[0]
+                self.assertEqual((channel, target, reply.status), ("cpu", None, "Timeout"))
+                self.assertEqual(ec.last_probe_failure[-1], reply.diagnostic)
+                if stage != "exception":
+                    self.assertIn("8 次轮询", reply.detail)
+                    self.assertIn("输入忙=" + ("0" if stage == "receive" else "1"), reply.detail)
+
+    def test_preflight_nonautomatic_is_distinct_from_read_error(self):
+        ec = self.controller("initial-zero")
+        ok, reason = ec._check_registers(require_auto=True)
+        self.assertFalse(ok)
+        self.assertIn("处于自动调度", reason)
+        self.assertEqual(ec.read_fail_count, 0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_timeout_metadata_only_allowed_on_failed_reads(self):
+        self.assertEqual(_decode(["cpu", "Timeout", "-", "0"], "cpu", False), FanReply("Timeout"))
+        for status, value, flag, writing in (("Timeout:Start:8:1", "-", "0", True),
+                                              ("Timeout:Start:8:1", "255", "0", False),
+                                              ("Timeout:Start:8:1", "-", "1", False),
+                                              ("Timeout:Unknown:8:1", "-", "0", False),
+                                              ("Timeout:Receive:0:0", "-", "0", False),
+                                              ("Timeout:Receive:8:8", "-", "0", False)):
+            with self.assertRaises(ValueError):
+                _decode(["cpu", status, value, flag], "cpu", writing)
+
     def test_cpu_readback_missing_never_uses_matching_data(self):
         ec = self.controller("no-ready")
         self.assertIs(ec.apply_result(55, 60), FanApplyResult.FAILED)
-        self.assertEqual(self.calls[4][2], FanReply("Timeout"))
+        self.assertEqual(self.calls[4][2].status, "Timeout")
+        self.assertIn("等待 EC 返回数据", self.calls[4][2].detail)
         self.assertEqual(ec.read_fail_count, 1)
         self.assertEqual(self.writes(), [("cpu", 55), ("gpu", 60), ("cpu", 255), ("gpu", 255)])
         self.assertFalse(ec.restore_required)

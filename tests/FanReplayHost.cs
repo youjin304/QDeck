@@ -50,6 +50,9 @@ static class FanReplayHost
     static int Replay(string scenario, ReplayLink link)
     {
         var protocol = new FanProtocol(new FanExchange(link, 8));
+        if (scenario == "timeout-start") link.Busy = true;
+        if (scenario == "timeout-input") link.OnStatus = delegate { link.Busy = true; };
+        if (scenario == "timeout-exception") link.OnStatus = delegate { throw new TimeoutException(); };
         string deferred = null, line;
         int n = 0;
         while ((line = Console.ReadLine()) != null)
@@ -58,11 +61,17 @@ static class FanReplayHost
             link.Fail = scenario == "lost" && n == 3 ? "lost" : null;
             link.Contended = (scenario == "busy" && n == 3) || (scenario == "late" && n == 4)
                 || (scenario == "retry-release" && n >= 4 && n <= 15);
-            link.ReadyAfter = scenario == "no-ready" && n == 5 ? 8 : 0;
+            link.ReadyAfter = (scenario == "no-ready" && n == 5) || scenario == "timeout-receive" ? 8 : 0;
             link.Stale = scenario == "stale" && n == 1;
             string reply;
             try { reply = protocol.Execute(line, CancellationToken.None); }
             catch (FormatException) { return 3; }
+            if (scenario.StartsWith("timeout-", StringComparison.Ordinal))
+            {
+                int expected = scenario == "timeout-start" ? 8 : scenario == "timeout-input" ? 9 :
+                               scenario == "timeout-receive" ? 10 : 1;
+                if (link.Polls != expected || link.Reads != 0 || link.Sends != 0 || link.Locked) return 5;
+            }
 
             if (scenario == "hung" && n == 3) Thread.Sleep(60000);
             if ((scenario == "exit-write" && n == 3) || (scenario == "exit-release" && n == 8))
