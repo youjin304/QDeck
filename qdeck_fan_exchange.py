@@ -43,10 +43,10 @@ def _timeout_reply(status, writing, sent):
     outcome = (" · 目标值可能已发出" if sent else " · 目标值未发出") if writing else ""
     if payload == "Exception":
         return FanReply("Timeout", may_have_written=sent, detail="底层调用抛出超时异常" + outcome)
-    match = re.fullmatch(r"([A-Za-z]+):([1-9][0-9]{0,9}):([0-7])", payload)
+    match = re.fullmatch(r"([A-Za-z]+):([1-9][0-9]{0,9}):([0-7])(?::([013457]{32}):([0-9]{1,16}))?", payload)
     if not match:
         raise ValueError("Invalid timeout")
-    phase, polls, last = match.groups()
+    phase, polls, last, trace, gap = match.groups()
     phases = _WRITE_PHASE if writing else _READ_PHASE
     if phase not in phases or sent != (phase == "Finish") or int(polls) > 2**31 - 1:
         raise ValueError("Inconsistent timeout phase")
@@ -60,6 +60,12 @@ def _timeout_reply(status, writing, sent):
     elif flags not in (1, 5) or (phase == "Start" and flags != 1):
         raise ValueError("Invalid busy state")
     state = f"输入忙={flags & 1} 输出就绪={(flags >> 1) & 1} 系统待处理={(flags >> 2) & 1}"
+    if trace is not None:
+        if phase != "Receive" or polls != "32" or trace[-1] != last:
+            raise ValueError("Inconsistent receive trace")
+        ready = sum(int(sample) & 2 != 0 for sample in trace)
+        state += (f" · 观察到输出就绪 {ready} 次 · 最大轮询间隔 {int(gap) / 1000:.3f} ms"
+                  f" · 状态序列 {trace}")
     return FanReply("Timeout", may_have_written=sent,
                     detail=f"{phases[phase]}{outcome} · {polls} 次轮询 · 末次 {state}")
 

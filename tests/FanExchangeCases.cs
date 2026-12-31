@@ -19,6 +19,28 @@ static class FanExchangeCases
               ", may have written " + result.MayHaveWritten);
     }
 
+    static void ReceiveTiming()
+    {
+        int sleeps = 0;
+        var link = new ReplayLink { ReadyAfter = 3 };
+        var bus = new FanExchange(link, 32, delegate { sleeps++; });
+        Expect(bus.Read(Cpu, Run, true), ExchangeStatus.Read, 55);
+        Check(link.OutputPolls == 4 && sleeps == 0 && link.Starts == 1, "early preflight response");
+        Expect(bus.Read(Gpu, Run), ExchangeStatus.Read, 55);
+        Check(link.OutputPolls == 4 && sleeps == 3, "ordinary read changed");
+
+        sleeps = 0;
+        link.ReadyAfter = 32;
+        link.CanResync = false;
+        var failed = bus.Read(Cpu, Run, true);
+        Expect(failed, ExchangeStatus.Timeout);
+        Check(link.OutputPolls == 32 && sleeps == 28 && link.Reads == 2, "preflight budget");
+        Check(failed.TimeoutDetail.StartsWith("Receive:32:0:" + new string('0', 32) + ":"),
+              "missing receive history");
+        Expect(bus.Read(Gpu, Run, true), ExchangeStatus.Unresolved);
+        Check(link.Starts == 3 && link.Sends == 0 && !link.Locked, "retried partial command");
+    }
+
     static void Session()
     {
         var link = new ReplayLink { ReadyAfter = 500 };
@@ -147,6 +169,7 @@ static class FanExchangeCases
         switch (args[0])
         {
             case "session": Session(); break;
+            case "receive-timing": ReceiveTiming(); break;
             case "zero": Zero(); break;
             case "stale": Stale(); break;
             case "faults": Faults(); break;

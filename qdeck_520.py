@@ -2182,6 +2182,7 @@ class Window(QWidget):
                     del self.icon_preview
                 elif self.setting_key == "sampling":
                     self.pawnio_button = None
+                    self.pawnio_read_button = None
                 del self.setting_pages[self.setting_ids[self.setting_key]]
                 self.setting_content.removeWidget(previous)
                 previous.deleteLater()
@@ -2503,6 +2504,8 @@ class Window(QWidget):
         return available, available and not self.ec.dry_run
 
     def update_device_controls(self, control_state=None):
+        if getattr(self, "pawnio_read_button", None) is not None:
+            self.pawnio_read_button.setEnabled(self.pawnio_read_available())
         if self.light_panel is not None:
             ready = bool(self.ec and self.ec.can_change_lights and not self.options.dry_run)
             self.light_apply.setVisible(ready)
@@ -3010,13 +3013,44 @@ class Window(QWidget):
             self.pawnio_button.setEnabled(not self.options.sim and not self.options.dry_run
                                           and not getattr(self, "pawnio_pending", False)
                                           and getattr(self.ec, "pawnio", False) is not True)
-            setting_row(rows, "实验通道", self.pawnio_button, last=True)
+            setting_row(rows, "实验通道", self.pawnio_button)
+            self.pawnio_read_button = button("仅测试 CPU 读回", self.check_pawnio_read)
+            self.pawnio_read_button.setEnabled(self.pawnio_read_available())
+            setting_row(rows, "接管前诊断", self.pawnio_read_button, last=True)
             hint = label("默认使用 ec-probe。仅在启动后尚未接管时可切换，需单独安装官方 PawnIO 驱动。"
-                         "重启后恢复默认通道。", "muted")
+                         "重启后恢复默认通道。选择 PawnIO 后可单次测试 CPU 风扇读回，不会接管风扇。", "muted")
             hint.setWordWrap(True)
             rows.addWidget(hint)
             box.addWidget(backend)
         return frame
+
+    def pawnio_read_available(self):
+        return (not self.quitting and not self.options.sim and not self.options.dry_run
+                and not self.fan_restore_pending and self.fan_restore_confirmed
+                and not getattr(self, "pawnio_pending", False) and not self.graphics_pending
+                and bool(self.worker and self.worker.running)
+                and getattr(self.ec, "can_test_pawnio_read", False) is True)
+
+    def check_pawnio_read(self):
+        if not self.pawnio_read_available():
+            return
+        if MessageDialog.question(self, "仅测试 CPU 读回",
+                                  "将直接访问 EC 一次，读取 CPU 风扇 0x2C，不下发转速。"
+                                  "仍可能出现 ACPI 异常。请保持接电并关闭其他风扇工具。是否继续？",
+                                  defaultButton=MessageDialog.StandardButton.No) != MessageDialog.StandardButton.Yes:
+            return
+        if not self.pawnio_read_available():
+            return
+        self.pawnio_pending = True
+        self.update_device_controls()
+
+        def done(result):
+            self.pawnio_pending = False
+            self.update_device_controls()
+            ok, message = result
+            self.curve_notice("PawnIO 单次读回", message, warning=not ok)
+
+        self.run_io(self.ec.test_pawnio_read, done, failure_result=(False, "CPU 读回测试中断"))
 
     def choose_pawnio(self):
         if (self.quitting or self.options.dry_run or self.options.sim or self.fan_restore_pending

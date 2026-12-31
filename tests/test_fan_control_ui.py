@@ -88,6 +88,30 @@ class FanControlUiTests(unittest.TestCase):
         self.assertFalse(follow.toolTip())
         controls.deleteLater()
 
+    def test_read_test_requires_consent_and_survives_page_disposal(self):
+        self.start_monitor(dry_run=True)
+        w = self.window
+        w.ec.can_test_pawnio_read = True
+        w.ec.test_pawnio_read = Mock(return_value=(True, "只读"))
+        w.run_io = Mock()
+        w.curve_notice = Mock()
+        w.pawnio_read_button = Mock()
+        with patch.object(MessageDialog, "question", return_value=MessageDialog.StandardButton.No):
+            w.check_pawnio_read()
+        w.run_io.assert_not_called()
+        with patch.object(MessageDialog, "question", return_value=MessageDialog.StandardButton.Yes):
+            w.check_pawnio_read()
+            w.check_pawnio_read()
+        w.run_io.assert_called_once()
+        self.assertTrue(w.pawnio_pending)
+        self.assertFalse(w.fan_control_state()[0])
+        w.pawnio_read_button = None
+        action, done = w.run_io.call_args.args
+        done(action())
+        self.assertFalse(w.pawnio_pending)
+        self.assertTrue(w.ec.dry_run)
+        w.cfg.set.assert_not_called()
+
     def test_pawnio_is_opt_in_and_never_saves_follow(self):
         self.start_monitor(dry_run=True)
         w = self.window

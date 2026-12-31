@@ -15,7 +15,7 @@ namespace QDeck.Fans
 
         internal PawnIoSession(IFanLink link, Func<bool> onAc)
         {
-            exchange = new FanExchange(link, 32, true);
+            exchange = new FanExchange(link, 32, delegate { Thread.Sleep(1); });
             this.onAc = onAc;
         }
 
@@ -23,7 +23,7 @@ namespace QDeck.Fans
         {
             if (!target.HasValue)
             {
-                var result = exchange.Read(channel, stop);
+                var result = exchange.Read(channel, stop, preflight: !OwesRelease);
                 bool automatic = result.Status == ExchangeStatus.Read && result.Value == 255;
                 pairAuto = cpuAuto && channel == FanChannel.Gpu && automatic;
                 cpuAuto = channel == FanChannel.Cpu && automatic;

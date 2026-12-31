@@ -295,7 +295,8 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
         if len(events) >= 800:
             add("查询范围", "最近 800 条匹配记录")
         for stamp, record, number in events[:12]:
-            add(f"ACPI {number}", f"{_dt.datetime.fromtimestamp(stamp):%Y-%m-%d %H:%M:%S} · 记录 {record}")
+            when = _dt.datetime.fromtimestamp(stamp).isoformat(sep=" ", timespec="milliseconds")
+            add(f"ACPI {number}", f"{when} · 记录 {record}")
             for operation in ec_activity.event_context((stamp, record, number)):
                 lines.append(f"  QDeck 同期操作（±5 秒） · {operation}")
 
@@ -328,6 +329,8 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
             add("读取失败次数", getattr(ec, "read_fail_count", 0))
             add("读回确认异常次数", getattr(ec, "confirm_fail_count", 0))
             add("启动自检", getattr(ec, "startup_probe_msg", "未知"))
+            if getattr(ec, "pawnio_read_test", ""):
+                add("PawnIO 单次读回", ec.pawnio_read_test)
             add("当前控制状态", getattr(ec, "probe_msg", "未知"))
             for label, value in fan_failure_details(ec):
                 add(label, value)

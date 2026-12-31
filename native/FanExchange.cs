@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 
@@ -60,21 +61,24 @@ namespace QDeck.Fans
     {
         readonly IFanLink link;
         readonly int pollLimit;
-        readonly bool yieldWhilePolling;
+        readonly Action pause;
+        // Only the live 32-poll protocol carries the bounded receive trace.
+        readonly char[] receiveTrace;
         bool interrupted;
 
-        internal FanExchange(IFanLink link, int pollLimit, bool yieldWhilePolling = false)
+        internal FanExchange(IFanLink link, int pollLimit, Action pause = null)
         {
             if (link == null) throw new ArgumentNullException("link");
             if (pollLimit < 1) throw new ArgumentOutOfRangeException("pollLimit");
             this.link = link;
             this.pollLimit = pollLimit;
-            this.yieldWhilePolling = yieldWhilePolling;
+            this.pause = pause;
+            if (pollLimit == 32) receiveTrace = new char[pollLimit];
         }
 
-        internal ExchangeResult Read(FanChannel channel, CancellationToken stop)
+        internal ExchangeResult Read(FanChannel channel, CancellationToken stop, bool preflight = false)
         {
-            return Transfer(channel, null, stop);
+            return Transfer(channel, null, stop, preflight);
         }
 
         internal ExchangeResult Write(FanChannel channel, byte value, CancellationToken stop)
@@ -87,22 +91,31 @@ namespace QDeck.Fans
         // output byte while waiting to start another command.
         enum Phase { Start, Input, Receive, Target, Finish }
 
-        ExchangeResult PollTimeout(Phase phase, LinkStatus status)
+        ExchangeResult PollTimeout(Phase phase, LinkStatus status, long maxGap = 0)
         {
             // Reuse the final poll. Only Finish runs after submitting the target.
             string detail = string.Format(System.Globalization.CultureInfo.InvariantCulture,
                 "{0}:{1}:{2}", phase, pollLimit, (int)status);
+            if (phase == Phase.Receive && receiveTrace != null)
+            {
+                long us = (long)(maxGap * 1000000.0 / Stopwatch.Frequency);
+                detail += ":" + new string(receiveTrace) + ":" + us.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
             return new ExchangeResult(ExchangeStatus.Timeout,
                 mayHaveWritten: phase == Phase.Finish, timeoutDetail: detail);
         }
 
-        ExchangeResult? Wait(Phase phase, CancellationToken stop)
+        ExchangeResult? Wait(Phase phase, CancellationToken stop, bool preflight = false)
         {
             LinkStatus status = LinkStatus.Clear;
+            long previous = 0, maxGap = 0;
+            // Before ownership only: check the first four response samples without
+            // a scheduler sleep. Never add polls or shorten a handback wait.
+            int firstPause = phase == Phase.Receive && preflight ? 4 : 1;
             for (int i = 0; i < pollLimit; ++i)
             {
                 if (stop.IsCancellationRequested) return new ExchangeResult(ExchangeStatus.Cancelled);
-                if (yieldWhilePolling && i > 0) Thread.Sleep(1);
+                if (pause != null && i >= firstPause) pause();
                 status = link.ReadStatus();
                 if ((status & (LinkStatus.Error | LinkStatus.Missing)) != 0) return new ExchangeResult(ExchangeStatus.IoError);
                 if (stop.IsCancellationRequested) return new ExchangeResult(ExchangeStatus.Cancelled);
@@ -112,8 +125,15 @@ namespace QDeck.Fans
                 bool ready = (status & LinkStatus.OutputReady) != 0;
                 if (phase != Phase.Receive && ready) return new ExchangeResult(ExchangeStatus.UnexpectedOutput);
                 if ((status & LinkStatus.InputBusy) == 0 && (phase != Phase.Receive || ready)) return null;
+                if (phase == Phase.Receive && receiveTrace != null)
+                {
+                    receiveTrace[i] = (char)('0' + (int)status);
+                    long now = Stopwatch.GetTimestamp();
+                    if (i != 0) maxGap = Math.Max(maxGap, now - previous);
+                    previous = now;
+                }
             }
-            return PollTimeout(phase, status);
+            return PollTimeout(phase, status, maxGap);
         }
 
         static ExchangeResult Submitted(ExchangeStatus status)
@@ -130,7 +150,7 @@ namespace QDeck.Fans
             LinkStatus status = LinkStatus.Clear;
             for (int i = 0; i < pollLimit; ++i)
             {
-                if (yieldWhilePolling && i > 0) Thread.Sleep(1);
+                if (pause != null && i > 0) pause();
                 status = link.ReadStatus();
                 if (status == LinkStatus.Missing && !missing)
                 {
@@ -148,7 +168,7 @@ namespace QDeck.Fans
             return missing ? Submitted(ExchangeStatus.IoError) : PollTimeout(Phase.Finish, status);
         }
 
-        ExchangeResult Transfer(FanChannel channel, byte? target, CancellationToken stop)
+        ExchangeResult Transfer(FanChannel channel, byte? target, CancellationToken stop, bool preflight = false)
         {
             if (channel != FanChannel.Cpu && channel != FanChannel.Gpu)
                 throw new ArgumentOutOfRangeException("channel");
@@ -179,7 +199,7 @@ namespace QDeck.Fans
                 if (!link.TrySelect(channel)) return new ExchangeResult(ExchangeStatus.IoError);
                 // After selecting a read address, only the response remains.
                 // Finish that bounded receive and discard it if the caller cancelled.
-                error = target.HasValue ? Wait(Phase.Target, stop) : Wait(Phase.Receive, CancellationToken.None);
+                error = target.HasValue ? Wait(Phase.Target, stop) : Wait(Phase.Receive, CancellationToken.None, preflight);
                 if (error.HasValue) return error.Value;
 
                 if (target.HasValue)

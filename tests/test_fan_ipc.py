@@ -77,6 +77,40 @@ class FanIpcTests(unittest.TestCase):
     def writes(self):
         return [(c, v) for c, v, _ in self.calls if v is not None]
 
+    @patch("qdeck_ec.ac_line_status", return_value=1)
+    def test_one_shot_read_cannot_arm_or_skip_next_preflight(self, _ac):
+        ec = self.controller()
+        ec.pawnio = True
+        ec.session_armed = False
+        self.assertTrue(ec.test_pawnio_read()[0])
+        self.assertIn("自动档", ec.pawnio_read_test)
+        self.assertFalse(ec.test_pawnio_read()[0])
+        self.assertFalse(ec.session_armed)
+        self.assertFalse(ec.restore_required)
+        self.assertTrue(ec.dry_run)
+        self.assertEqual([(c, v) for c, v, _ in self.calls], [("cpu", None)])
+        self.assertTrue(ec.set_session_follow(True))
+        self.assertIs(ec.apply_result(45, 60), FanApplyResult.APPLIED)
+        self.assertEqual([(c, v) for c, v, _ in self.calls[1:3]], [("cpu", None), ("gpu", None)])
+        self.assertTrue(ec.restore_auto())
+
+    @patch("qdeck_ec.ac_line_status", return_value=1)
+    def test_one_shot_timeout_stays_read_only_and_never_restores(self, ac):
+        ec = self.controller("timeout-receive")
+        ec.pawnio = True
+        ec.session_armed = False
+        ac.return_value = 0
+        self.assertFalse(ec.test_pawnio_read()[0])
+        self.assertFalse(self.calls)
+        ac.return_value = 1
+        self.assertFalse(ec.test_pawnio_read()[0])
+        self.assertIn("等待 EC 返回数据", ec.pawnio_read_test)
+        self.assertTrue(ec.pawnio_locked)
+        self.assertFalse(ec.test_pawnio_read()[0])
+        self.assertFalse(ec.set_session_follow(True))
+        self.assertTrue(ec.restore_auto())
+        self.assertEqual([(c, v) for c, v, _ in self.calls], [("cpu", None)])
+
     def test_both_channels_and_verified_zero_use_one_session(self):
         ec = self.controller("initial-zero")
         self.assertIs(ec.apply_result(0, 60), FanApplyResult.APPLIED)
@@ -319,6 +353,19 @@ class FanIpcTests(unittest.TestCase):
         self.assertIn("处于自动调度", reason)
         self.assertEqual(ec.read_fail_count, 0)
         self.assertEqual(len(self.calls), 1)
+
+    def test_receive_trace_keeps_busy_output_and_rejects_inconsistent_samples(self):
+        trace = "13" + "0" * 30
+        def decode(samples):
+            return _decode(["cpu", "Timeout:Receive:32:0:" + samples + ":15678", "-", "0"], "cpu", False)
+        reply = decode(trace)
+        self.assertEqual(reply.status, "Timeout")
+        self.assertIn("观察到输出就绪 1 次", reply.detail)
+        self.assertIn("15.678 ms", reply.detail)
+        self.assertFalse(reply.may_have_written)
+        for malformed in ("0" * 31, "2" + "0" * 31, "0" * 31 + "1"):
+            with self.assertRaises(ValueError):
+                decode(malformed)
 
     def test_timeout_metadata_must_agree_with_direction_phase_and_submission(self):
         self.assertEqual(_decode(["cpu", "Timeout", "-", "0"], "cpu", False), FanReply("Timeout"))

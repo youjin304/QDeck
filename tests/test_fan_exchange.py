@@ -26,6 +26,9 @@ class FanExchangeTests(unittest.TestCase):
     def test_25_consecutive_output_timeouts_and_recovery(self):
         self.replay("session")
 
+    def test_preflight_early_response_preserves_recovery_timing_and_poll_budget(self):
+        self.replay("receive-timing")
+
     def test_verified_zero_is_not_io_failure(self):
         self.replay("zero")
 

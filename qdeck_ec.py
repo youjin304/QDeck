@@ -66,6 +66,7 @@ class ECController:
         self.exe = None
         # A selected host owns this session, including recovery. Never auto-switch.
         self.pawnio = False
+        self.pawnio_read_test = ""
         self._pawnio_verified = False
         self._exchange: FanExchangeClient | None = None
         self.cwd = None
@@ -300,6 +301,41 @@ class ECController:
             self.probe_msg = self.startup_probe_msg = "PawnIO 实验通道已就绪 · 仅本次启动有效"
             Log.write("[ec] " + self.probe_msg)
             return True, self.probe_msg
+
+    @property
+    def can_test_pawnio_read(self):
+        return (self.pawnio and not self.simulated and self.can_control and self.dry_run
+                and not self.session_armed and not self.restore_required and not self.write_count
+                and not self.pawnio_read_test and self._exchange is not None)
+
+    def test_pawnio_read(self):
+        """One explicit CPU read. Never arm, restore, or cache consent for a later takeover."""
+        with self._control_lock, self._io_lock:
+            if not self.can_test_pawnio_read or not is_admin():
+                return False, "请在新启动的只读会话中选择 PawnIO，每次启动只能测试一次。"
+            if (not self.cfg.get("control", "ec_fuse_enabled", default=True)
+                    or ac_line_status() != 1 or _proc_paths(self.OEM_PROCESSES)):
+                return False, "请连接交流电源、开启 EC 保护并退出官方控制台。"
+            if not self.can_test_pawnio_read:
+                return False, "监控状态已变化，已取消读取。"
+            self.pawnio_read_test = "正在读取 CPU 风扇 0x2C"
+            try:
+                reply = self._read_fan(self.REG_CPU, "CPU 单次读回测试", cancel_on_pause=True)
+                if reply.status == "Read":
+                    value = "自动档 (0xFF)" if reply.value == 255 else f"{reply.value}%"
+                    self.pawnio_read_test = f"CPU 风扇 0x2C 读回{value}，未接管，未测试 GPU。"
+                    Log.write("[ec] " + self.pawnio_read_test)
+                    return True, self.pawnio_read_test
+                reason = reply.diagnostic
+            except _ApplyCancelled:
+                reason = "读取被中断"
+            except Exception:
+                Log.exception("PawnIO 单次读回测试")
+                reason = "通信异常"
+            self.stop_writes()
+            self.pawnio_read_test = f"CPU 风扇 0x2C 单次读回失败 · {reason}"
+            self.probe_msg = self.control_notice = "CPU 风扇 0x2C 单次读回失败，仅监控"
+            return False, self.pawnio_read_test
 
     def pawnio_watch(self):
         if not self.pawnio or not self.restore_required or self.dry_run:
