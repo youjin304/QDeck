@@ -54,19 +54,10 @@ namespace QDeck.Desktop
         {
             if (mode < 0 || mode >= DesktopStyle.Modes.Length)
                 throw new ArgumentOutOfRangeException("mode");
-            return Evaluate(FanConfig.Defaults(2*mode + (gpu ? 1 : 0)), temperature);
-        }
-
-        private static double Evaluate(System.Collections.Generic.List<Knot> curve, double temperature)
-        {
-            if (temperature <= curve[0].X) return curve[0].Y;
-            for (int i = 1; i < curve.Count; i++)
-            {
-                Knot a = curve[i-1], b = curve[i];
-                if (temperature <= b.X)
-                    return a.Y + (b.Y-a.Y)*(temperature-a.X)/(b.X-a.X);
-            }
-            return curve[curve.Count-1].Y;
+            var curve = FanConfig.Defaults(2*mode + (gpu ? 1 : 0));
+            double? target = FanCurve.Evaluate(curve, temperature);
+            if (!target.HasValue) throw new ArgumentOutOfRangeException("temperature");
+            return target.Value;
         }
 
         private void PaintFans(Graphics g, Sampling.Sample sample, int w, int h)
@@ -86,7 +77,8 @@ namespace QDeck.Desktop
             Label(g, gpu ? "GPU 风扇" : "CPU 风扇", headline, ink, x+20, 153, 165, 36);
             Label(g, Degrees(temp), normal, muted, x+w-155, 159, 134, 24, true);
             var curve = config.Points(gpu ? 1 : 0);
-            string value = following && temp.HasValue ? Evaluate(curve, temp.Value).ToString("F1")+"%" : "—";
+            double? target = following ? FanCurve.Evaluate(curve, temp) : null;
+            string value = target.HasValue ? target.Value.ToString("F1")+"%" : "—";
             Label(g, value, metric, color, x+20, 191, w-40, 50);
             Label(g, "目标转速  /  %", small, muted, x+20, 244, w-40);
             if (drag >= 0 && dragChip == (gpu ? 1 : 0))
@@ -113,7 +105,7 @@ namespace QDeck.Desktop
             using (var brush = new SolidBrush(color))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                int ax = left, ay = axisY(Evaluate(curve, 20));
+                int ax = left, ay = axisY(FanCurve.Evaluate(curve, 20).Value);
                 foreach (Knot p in curve)
                 {
                     int bx = axisX(p.X), by = axisY(p.Y);
@@ -124,10 +116,10 @@ namespace QDeck.Desktop
                     ay = by;
                 }
                 g.DrawLine(pen, Px(ax), Px(ay), Px(right), Px(ay));
-                if (following && temp.HasValue)
+                if (target.HasValue)
                 {
                     int tx = axisX(Math.Max(20, Math.Min(110, temp.Value)));
-                    int ty = axisY(Evaluate(curve, temp.Value));
+                    int ty = axisY(target.Value);
                     pen.DashStyle = DashStyle.Dot;
                     g.DrawLine(pen, Px(tx), Px(bottom), Px(tx), Px(ty));
                     g.FillEllipse(brush, Px(tx-6), Px(ty-6), Px(12), Px(12));

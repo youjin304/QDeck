@@ -6,10 +6,25 @@ import base64
 from dataclasses import dataclass
 from pathlib import Path
 import queue
+import struct
 import subprocess
 import sys
 import threading
 import time
+from typing import NamedTuple
+
+
+class CurveResult(NamedTuple):
+    curves: tuple
+    temperatures: tuple
+    targets: tuple
+
+
+def _curve_packet(curves):
+    def encode(points):
+        raw = b"".join(struct.pack("<dd", x, y) for x, y in points)
+        return base64.b64encode(raw).decode("ascii")
+    return ".".join(map(encode, curves))
 
 
 @dataclass
@@ -24,6 +39,7 @@ class Sample:
     Bridge: float | None = None
     FirmwareReady: bool = False
     GpuDisabled: bool = False
+    Computed: CurveResult | None = None
 
     def fill_missing(self, backup):
         if self.Cpu is None:
@@ -56,7 +72,7 @@ def _options(profile):
     if profile is None:
         return ("--sim", "500")
     mode = "--native" if profile.uses_native_wmi else "--legacy"
-    minimum = profile.default_poll_ms if profile.has_fan_control else 500
+    minimum = profile.minimum_poll_ms if profile.has_fan_control else 500
     def codes(values):
         return ",".join(map(str, sorted(values))) or "-"
     return (mode, str(minimum), codes(profile.firmware_reads),
@@ -67,6 +83,8 @@ class SamplingHost:
     def __init__(self, options):
         self.options = options
         self._lock = threading.Lock()
+        self._curve_id = 0
+        self._loaded_curves = None
         self._responses = queue.Queue()
         self.tray_events = queue.Queue()
         self.tick = threading.Event()
@@ -91,8 +109,17 @@ class SamplingHost:
             self.tray_events.put("disconnected")
             self.tick.set()
 
-    def request(self, command):
+    def request(self, command, *, curves=None):
         with self._lock:
+            # Version assignment, command and acknowledgement share one lock.
+            # A new host always starts with an empty cache.
+            if curves is not None:
+                if curves != self._loaded_curves:
+                    self._curve_id += 1
+                    self._loaded_curves = None
+                    command += f" @{self._curve_id}:" + _curve_packet(curves)
+                else:
+                    command += f" @{self._curve_id}"
             if self.process.poll() is not None:
                 raise BrokenPipeError("Sampling process exited")
             self.process.stdin.write(command.encode("ascii") + b"\n")
@@ -109,18 +136,36 @@ class SamplingHost:
             status, _, data = response.decode("ascii").partition(" ")
             if status != "ok":
                 raise OSError(f"Sampling {command.split()[0]} failed: {data}")
+            if curves is not None:
+                data, _, tag = data.rpartition(" ")
+                if tag != f"@{self._curve_id}":
+                    self._loaded_curves = None
+                    raise ValueError("Mismatched fan curve revision")
+                self._loaded_curves = curves
             return data
 
-    def thermal(self, command):
-        values = self.request(command).split(" ")
-        if len(values) != 8:
+    def thermal(self, command, curves=None):
+        compute = bool(curves and all(curves))
+        data = self.request(command, curves=curves) if compute else self.request(command)
+        values = data.split(" ")
+        if len(values) != (10 if compute else 8):
             raise ValueError("Invalid temperature response")
-        return Sample(*map(_number, values))
+        frame = Sample(*map(_number, values[:8]))
+        if compute:
+            if frame.Cpu is None or frame.Gpu is None:
+                if values[8:] != ["-", "-"]:
+                    raise ValueError("Fan targets without both temperatures")
+            else:
+                targets = tuple(map(float, values[8:]))
+                if not all(0 <= value <= 100 for value in targets):
+                    raise ValueError("Invalid fan targets")
+                frame.Computed = CurveResult(curves, (frame.Cpu, frame.Gpu), targets)
+        return frame
 
-    def decode(self, buffer, system):
+    def decode(self, buffer, system, curves=None):
         raw = base64.b64encode(bytes(buffer)).decode("ascii")
         extra = base64.b64encode(bytes(system)).decode("ascii") if system is not None else "-"
-        frame = self.thermal(f"decode {raw} {extra}")
+        frame = self.thermal(f"decode {raw} {extra}", curves)
         frame.FirmwareReady = frame.Cpu is not None and frame.Gpu is not None
         return frame
 

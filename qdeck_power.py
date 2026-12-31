@@ -71,6 +71,41 @@ def _energy_saver_value(setting):
     return None
 
 
+class SleepNotifications:
+    """System-wide notification, independent of the Qt window or tray handle."""
+    def __init__(self, changed):
+        self.handle = ctypes.c_void_p()
+        try:
+            power = ctypes.WinDLL("powrprof")
+            register = power.PowerRegisterSuspendResumeNotification
+            register.argtypes = [wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            register.restype = wintypes.DWORD
+            self._unregister = power.PowerUnregisterSuspendResumeNotification
+            self._unregister.argtypes = [ctypes.c_void_p]
+            self._unregister.restype = wintypes.DWORD
+        except (AttributeError, OSError):
+            return
+
+        routine = ctypes.WINFUNCTYPE(wintypes.DWORD, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p)
+
+        @routine
+        def notification(_context, event, _setting):
+            if event in (4, 18):  # PBT_APMSUSPEND / PBT_APMRESUMEAUTOMATIC
+                changed(event == 4)
+            return 0
+
+        class Subscriber(ctypes.Structure):
+            _fields_ = [("callback", routine), ("context", ctypes.c_void_p)]
+
+        self._subscriber = Subscriber(notification, None)
+        if register(_DEVICE_NOTIFY_CALLBACK, ctypes.byref(self._subscriber), ctypes.byref(self.handle)):
+            self.handle = ctypes.c_void_p()
+
+    def close(self):
+        if self.handle and self._unregister(self.handle) == 0:
+            self.handle = ctypes.c_void_p()
+
+
 class EnergySaverNotifications:
     def __init__(self, changed):
         self.handle = ctypes.c_void_p()

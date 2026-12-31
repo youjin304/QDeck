@@ -16,7 +16,8 @@ class FanCompatibilityTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             out = Path(folder)
             check = _compile(out / "check.exe",
-                             [root / "native/FanConfig.cs", root / "tests/FanConfigSmoke.cs",
+                             [root / "native/FanCurve.cs", root / "native/FanConfig.cs",
+                              root / "tests/FanConfigSmoke.cs",
                               _desktop_style(root / "native", out)],
                              ["System.Drawing.dll", "System.Web.Extensions.dll"], True)
             source, saved, edited = (out / n for n in ("original.json", "copy.json", "edited.json"))

@@ -53,7 +53,7 @@ namespace QDeck.Sampling
             if(local!=null) using(var file=File.OpenRead(local)) return Extract(file);
             ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
             var request=(HttpWebRequest)WebRequest.Create(Url);
-            request.UserAgent="QDeck/5.37.1";
+            request.UserAgent="QDeck/5.37.2";
             request.Timeout=30000;
             request.ReadWriteTimeout=20000;
             request.MaximumAutomaticRedirections=4;

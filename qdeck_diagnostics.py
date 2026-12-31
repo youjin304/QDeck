@@ -9,6 +9,7 @@ import time
 from collections import deque
 from ctypes import wintypes
 
+from qdeck_config import effective_write_gap
 from qdeck_data import APP_NAME, Log, log_path
 from qdeck_ec_trace import ec_activity
 from qdeck_hardware import (
@@ -43,6 +44,20 @@ def parse_acpi_events(output):
             if timestamp.tzinfo is not None:
                 records.append((timestamp.timestamp(), int(record[1]), int(number[1])))
     return records
+
+
+def new_acpi_events(events, previous):
+    """Use the newest record of either type as the cursor. First scan sets the baseline."""
+    indexed = {record: (stamp, record, number) for stamp, record, number in events
+               if number in (13, 15)}
+    current = max(indexed, default=0)
+    fresh = [indexed[k] for k in sorted(indexed) if previous is not None and k > previous]
+    for stamp, record, number in fresh:
+        when = _dt.datetime.fromtimestamp(stamp).isoformat(timespec="milliseconds")
+        context = ec_activity.event_context((stamp, record, number), remember=True)
+        Log.write(f"[ec] Windows ACPI {number} · {when} · 记录 {record} · 前后 5 秒内已记录的操作"
+                  + " · " + (" | ".join(context) or "无匹配记录"))
+    return current, fresh
 
 
 def recent_acpi_events(*, timeouts_only=False, minutes=1440, limit=800, timeout=8, log_error=True):
@@ -159,6 +174,13 @@ def build_adaptation_report(app, *, version) -> dict:
         check = "启动自检未通过"
     elif profile.uses_native_fan_control and not ec.native_fan_supported:
         check = "自定义风扇协议未通过校验"
+    elif profile.fan_register_control:
+        if not ec.can_control:
+            check = "接管不可用 · 请查看本机 EC 诊断"
+        elif ec.restore_required:
+            check = "已尝试接管 · 交还时须核对双路自动档"
+        else:
+            check = "双路自动档待接管时检查" if profile.trial_registers else "工具已就绪 · 待接管时检查双路读回"
     else:
         check = "启动自检已通过"
 
@@ -175,11 +197,21 @@ def build_adaptation_report(app, *, version) -> dict:
                      "native_verified": bool(getattr(native, "native_verified", False))},
         "control": {"profile": profile.name, "status": profile.status, "check": check,
                     "fan_backend": ("RW_GMWMI" if profile.uses_native_fan_control
+                                    else "PawnIO" if getattr(ec, "pawnio", False) is True
                                     else "ec-probe" if profile.fan_register_control else None),
                     "fan_ready": bool(ec and ec.can_control),
                     "monitor_source": getattr(app.worker, "status", None),
                     "write_commands": sorted(profile.firmware_writes)},
     }
+
+
+def ec_fuse_state(worker):
+    result = getattr(worker, "ec_fuse_result", None)
+    if result is None:
+        return "正在停止曲线控制"
+    if not result:
+        return "自动调度未确认"
+    return "已阻止曲线接管" if getattr(worker, "ec_fuse_prevented", False) else "已确认自动调度"
 
 
 def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> str:
@@ -263,10 +295,10 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
         if len(events) >= 800:
             add("查询范围", "最近 800 条匹配记录")
         for stamp, record, number in events[:12]:
-            add(f"ACPI {number}", f"{_dt.datetime.fromtimestamp(stamp):%Y-%m-%d %H:%M:%S} · 记录 {record}")
-            if number == 13:
-                for operation in ec_activity.near(stamp)[-3:]:
-                    lines.append(f"  QDeck 同期操作 · {operation}")
+            when = _dt.datetime.fromtimestamp(stamp).isoformat(sep=" ", timespec="milliseconds")
+            add(f"ACPI {number}", f"{when} · 记录 {record}")
+            for operation in ec_activity.event_context((stamp, record, number)):
+                lines.append(f"  QDeck 同期操作（±5 秒） · {operation}")
 
     lines.append("")
     lines.append("【QDeck 本次运行的近期 EC 操作】")
@@ -278,11 +310,18 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
     try:
         if ec is not None:
             if native is not None:
-                add("通道", "原生 WMI（RW_GMWMI）" if native.native_verified else "系统监控")
+                add("传感器通道", "原生 WMI（RW_GMWMI）" if native.native_verified else "系统监控")
             elif not ec.profile.fan_register_control:
-                add("通道", "系统监控")
+                add("传感器通道", "系统监控")
+            add("风扇控制通道", getattr(ec, "fan_backend", "未知"))
             if ec.profile.fan_register_control:
-                add("风扇控制通道", ec.exe or "ec-probe 未就绪")
+                requests = ec_activity.fan_requests()
+                for backend, detail in requests.items():
+                    add(f"{backend} 请求", detail)
+                if requests:
+                    lines.append("本次运行的工具请求含失败、复核与交还。耗时包含进程启动或管道等待，不能等同于 EC 硬件访问次数或耗时。")
+                else:
+                    add("寄存器请求", "本次运行暂无已结束的请求")
             add("风扇控制就绪", "是" if ec.can_control else "否")
             add("只读监控", "是" if getattr(ec, "dry_run", True) else "否（跟随曲线）")
             add("写入次数", getattr(ec, "write_count", 0))
@@ -290,7 +329,11 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
             add("读取失败次数", getattr(ec, "read_fail_count", 0))
             add("读回确认异常次数", getattr(ec, "confirm_fail_count", 0))
             add("启动自检", getattr(ec, "startup_probe_msg", "未知"))
+            if getattr(ec, "pawnio_read_test", ""):
+                add("PawnIO 单次读回", ec.pawnio_read_test)
             add("当前控制状态", getattr(ec, "probe_msg", "未知"))
+            for label, value in fan_failure_details(ec):
+                add(label, value)
             if getattr(ec, "last_fan_check", ""):
                 add("最近异常读回", ec.last_fan_check)
             add("上次错误", getattr(ec, "last_error", "") or "无")
@@ -299,8 +342,7 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
     except Exception:
         Log.exception("diag/ec")
     if getattr(worker, "ec_fused", False):
-        result = getattr(worker, "ec_fuse_result", None)
-        add("ACPI 超时保护", "已确认自动调度" if result else "自动调度未确认" if result is False else "正在恢复")
+        add("ACPI 超时保护", ec_fuse_state(worker))
     else:
         add("ACPI 超时保护", "未触发")
 
@@ -311,13 +353,14 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
         if cfg is not None:
             for key, label in (("dry_run", "dry_run"),
                                ("poll_ms", "轮询间隔ms"),
-                               ("ec_write_min_gap_s", "写入最小间隔s"),
+                               ("ec_write_min_gap_s", "写入间隔设置s"),
                                ("hysteresis_pct", "死区%"),
                                ("ec_fuse_enabled", "EC 保护启用"),
                                ("ec_fuse_count", "EC 保护阈值"),
                                ("ec_fuse_window_min", "EC 保护窗口分钟"),
                                ("read_ec_in_readonly", "只读下读EC")):
                 add(label, cfg.get("control", key, default="（默认）"))
+            add("实际最小写入间隔s", effective_write_gap(cfg.get("control", "ec_write_min_gap_s", default=None)))
     except Exception:
         Log.exception("diag/cfg")
 
@@ -353,6 +396,16 @@ class _MemoryCountersEx2(PROCESS_MEMORY_COUNTERS_EX):
     _fields_ = [("PrivateWorkingSetSize", ctypes.c_size_t), ("SharedCommitUsage", ctypes.c_ulonglong)]
 
 
+def fan_failure_details(ec):
+    """Bounded, in-memory evidence. Never query the controller from a report."""
+    for label, field in (("最近调速通信异常", "last_control_failure"),
+                         ("最近交还通信异常", "last_release_issue"),
+                         ("最近交还结果", "last_release_result")):
+        value = getattr(ec, field, "")
+        if isinstance(value, str) and value:
+            yield label, value
+
+
 def _process_memory_info(counter_type, handle=None):
     read = ctypes.windll.psapi.GetProcessMemoryInfo
     read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD]
@@ -366,28 +419,38 @@ def _process_memory_info(counter_type, handle=None):
     return counters
 
 
+def _child_memory(counter_type, child):
+    if child is None or child.poll() is not None:
+        return None
+    try:
+        return _process_memory_info(counter_type, int(child._handle))
+    except OSError:
+        if child.poll() is None:
+            raise
+        return None
+
+
 def _memory_by_process(counter_type):
     from qdeck_sampling import sampling_process
-    main = _process_memory_info(counter_type)
-    worker = None
-    child = sampling_process()
-    if child is not None:
-        try:
-            worker = _process_memory_info(counter_type, int(child._handle))
-        except OSError:
-            if child.poll() is None:
-                raise
-    return main, worker
+    return _process_memory_info(counter_type), _child_memory(counter_type, sampling_process())
 
 
-def _combined_memory(counter_type):
+def _combined_memory(counter_type, fan_process=None):
     total, worker = _memory_by_process(counter_type)
-    if worker is not None:
-        total.WorkingSetSize += worker.WorkingSetSize
-        total.PrivateUsage += worker.PrivateUsage
+    for child in (worker, _child_memory(counter_type, fan_process)):
+        if child is None:
+            continue
+        total.WorkingSetSize += child.WorkingSetSize
+        total.PrivateUsage += child.PrivateUsage
         if counter_type is _MemoryCountersEx2:
-            total.PrivateWorkingSetSize += worker.PrivateWorkingSetSize
+            total.PrivateWorkingSetSize += child.PrivateWorkingSetSize
     return total
+
+
+def working_sets_mb(fan_process=None):
+    main, worker = _memory_by_process(PROCESS_MEMORY_COUNTERS_EX)
+    fans = _child_memory(PROCESS_MEMORY_COUNTERS_EX, fan_process)
+    return tuple(p.WorkingSetSize / 1048576 if p else 0 for p in (main, worker, fans))
 
 
 def memory_breakdown_mb():
@@ -397,8 +460,8 @@ def memory_breakdown_mb():
             (main.PrivateUsage + (worker.PrivateUsage if worker else 0)) / mib)
 
 
-def process_memory_counts():
-    counters = _combined_memory(_MemoryCountersEx2)
+def process_memory_counts(fan_process=None):
+    counters = _combined_memory(_MemoryCountersEx2, fan_process)
     return {"working_set": counters.WorkingSetSize,
             "private_working_set": counters.PrivateWorkingSetSize,
             "private_commit": counters.PrivateUsage}

@@ -88,7 +88,7 @@ class SamplingTests(unittest.TestCase):
                 ec = Mock(native=True, dry_run=True, profile=profile)
                 cfg = Mock()
                 cfg.get.side_effect = lambda *keys, default: default
-                cfg.mode_curve.return_value = [(0, 30), (100, 100)]
+                cfg.fan_curve_snapshot.return_value = (((20, 30), (100, 100)),) * 2
                 worker = qdeck_ec.ControlWorker(cfg, ec, history, True)
                 worker._guarded = False
                 with patch.object(worker, "_ec_safety_watch"):
@@ -173,18 +173,21 @@ class SamplingTests(unittest.TestCase):
         history = qdeck_ec.History()
         cfg = Mock()
         cfg.get.side_effect = lambda *keys, default: 10000 if keys[-1] == "poll_ms" else default
-        cfg.mode_curve.return_value = [(0, 30), (100, 100)]
+        cfg.fan_curve_snapshot.return_value = (((20, 30), (100, 100)),) * 2
         controller = Mock(native=None, dry_run=True, profile=SimpleNamespace(fan_register_control=False))
-        worker = qdeck_ec.ControlWorker(cfg, controller, history, True)
-        with patch.object(worker, "_ec_safety_watch", side_effect=received.set):
+        worker = qdeck_ec.ControlWorker(cfg, controller, history, True, on_sample=received.set)
+        with patch.object(worker, "_ec_safety_watch") as watch:
             worker.start()
             try:
                 self.assertTrue(received.wait(6))
             finally:
                 worker.stop(restore=False)
+        watch.assert_not_called()
         self.assertFalse(worker.thread.is_alive())
         self.assertIsNone(sampling_process())
         self.assertTrue(worker.latest["ok"])
+        self.assertEqual(worker.latest["computed"].targets,
+                         (worker.latest["curve_cpu"], worker.latest["curve_gpu"]))
         self.assertEqual(len(history.extra[0]), 16)
         self.assertIsNone(history.extra[0][11])
         controller.apply.assert_not_called()
@@ -241,6 +244,7 @@ class SamplingTests(unittest.TestCase):
 
     def test_memory_report_counts_child_once(self):
         child = Mock(_handle=456)
+        child.poll.return_value = None
         def memory(kind, handle=None):
             counters = kind()
             counters.WorkingSetSize = 10 if handle is None else 4
@@ -256,6 +260,37 @@ class SamplingTests(unittest.TestCase):
             read.assert_called_with(diagnostics._MemoryCountersEx2, 456)
             self.assertEqual(diagnostics.process_memory_mb(), (14 / 1048576, 17 / 1048576))
             self.assertEqual(diagnostics.memory_breakdown_mb(), (10 / 1048576, 4 / 1048576, 17 / 1048576))
+
+    def test_resident_fan_host_counted_until_exit_without_launching_anything(self):
+        fan = Mock(_handle=789)
+        fan.poll.return_value = None
+        worker = Mock(_handle=456)
+        worker.poll.return_value = None
+
+        def read(kind, handle=None):
+            value = {None: 10, 456: 4, 789: 7}[handle]
+            counters = kind()
+            counters.WorkingSetSize = value * 1048576
+            counters.PrivateWorkingSetSize = value
+            counters.PrivateUsage = value * 2
+            return counters
+
+        with patch("qdeck_sampling.sampling_process", return_value=worker), \
+                patch.object(diagnostics, "_process_memory_info", side_effect=read):
+            self.assertEqual(diagnostics.working_sets_mb(fan), (10, 4, 7))
+            self.assertEqual(diagnostics.process_memory_counts(fan), {
+                "working_set": 21 * 1048576, "private_working_set": 21, "private_commit": 42})
+            fan.poll.return_value = 0
+            self.assertEqual(diagnostics.working_sets_mb(fan), (10, 4, 0))
+            self.assertEqual(diagnostics.working_sets_mb(), (10, 4, 0))
+
+    def test_exited_host_during_memory_read_does_not_hide_live_access_errors(self):
+        fan = Mock(_handle=789)
+        fan.poll.side_effect = [None, 1, None, None]
+        with patch.object(diagnostics, "_process_memory_info", side_effect=OSError):
+            self.assertIsNone(diagnostics._child_memory(diagnostics._MemoryCountersEx2, fan))
+            with self.assertRaises(OSError):
+                diagnostics._child_memory(diagnostics._MemoryCountersEx2, fan)
 
     def test_pipe_requests_survive_concurrent_timer(self):
         host = sampler()

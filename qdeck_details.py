@@ -363,6 +363,8 @@ class ECDiagnostics(AnchoredDialog):
             return
 
         samples, operations = qdeck_diagnostics.temperature_replay(self.window_owner.history, event[0])
+        if not operations:
+            operations = qdeck_ec_trace.ec_activity.event_context(tuple(event))
         span = qdeck_diagnostics.EC_REPLAY_SECONDS
         summary = f"事件前后各 {span} 秒 · {len(samples)} 条样本" if samples else "本次运行没有保留该事件前后的采样。"
         self.replay_summary.setText(summary)
