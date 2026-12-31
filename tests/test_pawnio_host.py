@@ -27,14 +27,15 @@ class PawnIoHostTests(unittest.TestCase):
                            [ROOT / "native" / f for f in files] +
                            [ROOT / "tests/PawnIoReplay.cs", ROOT / "tests/PawnIoHostReplay.cs"], [], True)
 
-    def start(self, mode="normal"):
+    def start(self, mode="normal", *, diagnostic_only=False):
         proc = subprocess.Popen([self.exe, mode], cwd=self.folder, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
         self.addCleanup(proc.stderr.close)
-        client = FanExchangeClient(proc)
+        client = FanExchangeClient(proc, diagnostic_only=diagnostic_only)
         self.addCleanup(client.close)
-        self.assertEqual(client._responses.get(timeout=5).strip(), b"ready 1")
+        expected = b"ready diagnostic-1" if mode == "diagnostic" else b"ready 1"
+        self.assertEqual(client._responses.get(timeout=5).strip(), expected)
         return client
 
     def exchange(self, client, channel, value=None):
@@ -133,7 +134,35 @@ class PawnIoHostTests(unittest.TestCase):
         native.verify_native.return_value = (True, "offline")
         return ECController(cfg)
 
-    def test_opt_in_stays_read_only_until_armed_and_never_persists_follow(self):
+    def test_native_diagnostic_rejects_writes_and_second_read_without_port_access(self):
+        # Bypass the client-side guard in this memory-only replay to test the host.
+        client = self.start("diagnostic")
+        for ch, target in (("cpu", 35), ("gpu", 40), ("cpu", 255), ("gpu", None)):
+            self.assertEqual(self.exchange(client, ch, target), FanReply("Unavailable"))
+        self.assertEqual(self.exchange(client, "cpu"), FanReply("Read", 255))
+        self.assertEqual(self.exchange(client, "cpu"), FanReply("Unavailable"))
+        self.assertEqual(self.exchange(client, "cpu", 35), FanReply("Unavailable"))
+        self.finish(client, 0, b"6 0 255 255")
+
+    def test_diagnostic_controller_refuses_takeover_and_never_writes_on_shutdown(self):
+        ec = self.controller()
+        client = self.start("diagnostic", diagnostic_only=True)
+        with patch.object(FanExchangeClient, "open_pawnio", return_value=client):
+            self.assertTrue(ec.select_pawnio()[0])
+        self.assertFalse(ec.can_control)
+        self.assertTrue(ec.dry_run)
+        self.assertFalse(ec.set_session_follow(True))
+        self.assertIs(ec.apply_result(35, 40), FanApplyResult.READ_ONLY)
+        self.assertEqual(self.exchange(client, "cpu", 35), FanReply("Unavailable"))
+        self.assertEqual(client.last_answered, 0)
+        self.assertTrue(ec.test_pawnio_read()[0])
+        self.assertFalse(ec.test_pawnio_read()[0])
+        self.assertFalse(ec.restore_required)
+        self.assertTrue(ec.restore_auto(force=True))
+        self.assertEqual(client.last_answered, 1)
+        self.finish(client, 0, b"6 0 255 255")
+
+    def test_replay_only_opt_in_stays_read_only_until_armed_and_never_persists_follow(self):
         ec = self.controller()
         client = self.start()
         with patch.object(FanExchangeClient, "open_pawnio", return_value=client) as launch:

@@ -99,8 +99,9 @@ _WAKE = object()
 class FanExchangeClient:
     """Serialize requests. Sequence numbers are scoped to this process and its pipes."""
 
-    def __init__(self, process):
+    def __init__(self, process, *, diagnostic_only=False):
         self.process = process
+        self.diagnostic_only = diagnostic_only
         self._lock = threading.Lock()
         self._responses = queue.SimpleQueue()
         self._sequence = 0
@@ -143,13 +144,13 @@ class FanExchangeClient:
             exe = build_fan_host(folder)
         if not exe.is_file() or not (folder / "LpcACPIEC.bin").is_file():
             raise OSError("当前安装包没有 PawnIO 组件")
-        process = subprocess.Popen([str(exe), "--session"], cwd=folder,
+        process = subprocess.Popen([str(exe), "--diagnostic"], cwd=folder,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-        client = cls(process)
+        client = cls(process, diagnostic_only=True)
         try:
             reply = client._responses.get(timeout=6)
-            if reply not in (b"ready 1\r\n", b"ready 1\n"):
+            if reply not in (b"ready diagnostic-1\r\n", b"ready diagnostic-1\n"):
                 detail = (reply or b"").decode("ascii", "replace").strip()
                 if detail == "library":
                     raise OSError("未找到官方 PawnIO 运行库，请检查驱动安装")
@@ -199,6 +200,8 @@ class FanExchangeClient:
         interruptible = cancel_on_pause or (writing and target != 255)
         paused = self._paused
         with self._lock:
+            if self.diagnostic_only and (writing or channel != "cpu" or self._sequence):
+                return FanReply("Unavailable")
             if not self.connected:
                 return FanReply("Disconnected")
             if interruptible and paused.is_set():

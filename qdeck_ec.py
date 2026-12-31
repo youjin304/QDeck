@@ -238,7 +238,8 @@ class ECController:
         d = self.cfg.data
         control = d["control"]
         monitor = not self.session_armed if self.pawnio else bool(control.get("dry_run"))
-        return (self.simulated or self.power_hold or not self.profile.has_fan_control or monitor
+        return (self.simulated or self.power_hold or self.pawnio_diagnostic_only
+                or not self.profile.has_fan_control or monitor
                 or self._stop_writes.is_set()
                 or (self.profile.requires_session_arm and not self.session_armed)
                 or not bool(control.get("write_enabled", True)))
@@ -249,6 +250,14 @@ class ECController:
 
     @property
     def can_control(self) -> bool:
+        return not self.pawnio_diagnostic_only and self._channel_ready
+
+    @property
+    def pawnio_diagnostic_only(self) -> bool:
+        return self.pawnio and getattr(self._exchange, "diagnostic_only", True) is not False
+
+    @property
+    def _channel_ready(self) -> bool:
         channel_ok = (self.native_fan_supported and is_admin() if self.profile.uses_native_fan_control
                       else self.profile.fan_register_control and self._register_ready)
         return (channel_ok and not self.power_hold and self.probe_ok and not self.needs_admin
@@ -298,13 +307,15 @@ class ECController:
             self.pawnio = self.probe_ok = True
             self.needs_admin = False
             self.control_notice = ""
-            self.probe_msg = self.startup_probe_msg = "PawnIO 实验通道已就绪 · 仅本次启动有效"
+            self.probe_msg = self.startup_probe_msg = (
+                "PawnIO 仅供单次读回诊断。调速和接管已暂停。"
+                if self.pawnio_diagnostic_only else "PawnIO 离线回放已就绪")
             Log.write("[ec] " + self.probe_msg)
             return True, self.probe_msg
 
     @property
     def can_test_pawnio_read(self):
-        return (self.pawnio and not self.simulated and self.can_control and self.dry_run
+        return (self.pawnio and not self.simulated and self._channel_ready and self.dry_run
                 and not self.session_armed and not self.restore_required and not self.write_count
                 and not self.pawnio_read_test and self._exchange is not None)
 
@@ -346,6 +357,8 @@ class ECController:
                     self._fan_control_failure("采样保护", "PawnIO 通信或 EC 保护不可用", operation="读取")
 
     def set_session_follow(self, enabled):
+        if enabled and self.pawnio_diagnostic_only:
+            return False
         if enabled and self.pawnio and (self.restore_required or ac_line_status() != 1
                                       or not self.cfg.get("control", "ec_fuse_enabled", default=True)):
             self.probe_msg = "PawnIO 需要交流供电、EC 保护及已确认的自动调度"

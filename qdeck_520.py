@@ -1287,8 +1287,11 @@ class Window(QWidget):
 
     def pawnio_lock_notice(self):
         # Never offer a restart when an outstanding release needs attention.
-        if (self.fan_restore_pending or not self.fan_restore_confirmed
-                or getattr(self.ec, "pawnio_locked", False) is not True):
+        if self.fan_restore_pending or not self.fan_restore_confirmed:
+            return ""
+        if getattr(self.ec, "pawnio_diagnostic_only", False) is True:
+            return self.ec.probe_msg
+        if getattr(self.ec, "pawnio_locked", False) is not True:
             return ""
         return f"{self.ec.probe_msg}。如需重试，请从托盘退出并重启 QDeck，再选择 PawnIO。"
 
@@ -2499,6 +2502,7 @@ class Window(QWidget):
         available = bool(self.ec and self.worker and self.worker.running and self.device_profile.has_fan_control
                          and not self.options.dry_run and not self.fan_restore_pending
                          and not getattr(self, "pawnio_pending", False)
+                         and getattr(self.ec, "pawnio", False) is not True
                          and not self.worker.latest.get("gpu_disabled")
                          and self.fan_restore_confirmed and self.ec.can_control)
         return available, available and not self.ec.dry_run
@@ -2539,7 +2543,7 @@ class Window(QWidget):
             elif self.worker and self.worker.latest.get("gpu_disabled"):
                 text = "独显已禁用，缺少独显温度，双风扇曲线已暂停。"
             elif getattr(self.ec, "pawnio", False) is True:
-                text = "PawnIO · 实验通道 · 跟随曲线" if following else self.ec.probe_msg
+                text = self.ec.probe_msg
             elif available and self.device_profile.requires_session_arm:
                 text = "通道已就绪。每次启动后均可手动启用跟随曲线。"
             else:
@@ -2767,12 +2771,7 @@ class Window(QWidget):
                 return
             title = "测试风扇接管" if self.device_profile.requires_session_arm else "接管风扇"
             prompt = "允许 QDeck 按曲线控制风扇？"
-            if getattr(self.ec, "pawnio", False) is True:
-                title = "测试 PawnIO 风扇调度"
-                prompt = ("本次通过 PawnIO 直接访问 EC，仍可能遇到 ACPI 超时。请保持接电并关闭其他风扇工具。"
-                          "仅在双路均为自动档时接管，目标下限 30%。通信中断时可能无法恢复自动调速。"
-                          "是否仅本次跟随曲线？")
-            elif getattr(self.device_profile, "trial_registers", False):
+            if getattr(self.device_profile, "trial_registers", False):
                 prompt = ("此机型依据第三方资料适配，尚未通过 QDeck 实机验证。曲线限制的是风扇上限，"
                           "设得过低可能影响散热。仅在接电并确认双路自动调度后尝试接管。"
                           "是否仅本次启用？")
@@ -3009,7 +3008,7 @@ class Window(QWidget):
         box.addWidget(protection)
         if getattr(self.device_profile, "pawnio_eligible", False) is True:
             backend, rows = card("风扇通信")
-            self.pawnio_button = button("本次使用 PawnIO", self.choose_pawnio)
+            self.pawnio_button = button("启用 PawnIO 只读诊断", self.choose_pawnio)
             self.pawnio_button.setEnabled(not self.options.sim and not self.options.dry_run
                                           and not getattr(self, "pawnio_pending", False)
                                           and getattr(self.ec, "pawnio", False) is not True)
@@ -3017,8 +3016,8 @@ class Window(QWidget):
             self.pawnio_read_button = button("仅测试 CPU 读回", self.check_pawnio_read)
             self.pawnio_read_button.setEnabled(self.pawnio_read_available())
             setting_row(rows, "接管前诊断", self.pawnio_read_button, last=True)
-            hint = label("默认使用 ec-probe。仅在启动后尚未接管时可切换，需单独安装官方 PawnIO 驱动。"
-                         "重启后恢复默认通道。选择 PawnIO 后可单次测试 CPU 风扇读回，不会接管风扇。", "muted")
+            hint = label("PawnIO 调速已暂停。启用诊断后，本次会话只能监控，可手动读取一次 CPU 风扇。"
+                         "读回成功也不能确认双路已经交还。", "muted")
             hint.setWordWrap(True)
             rows.addWidget(hint)
             box.addWidget(backend)
@@ -3060,9 +3059,9 @@ class Window(QWidget):
         if not self.ec.dry_run or self.ec.restore_required or self.ec.write_count:
             self.curve_notice("PawnIO", "请在新启动、尚未接管的只读会话中选择。")
             return
-        if MessageDialog.question(self, "本次使用 PawnIO",
-                                  "将加载已安装的官方驱动和 EC 模块，保持只读监控。"
-                                  "本次不再使用 ec-probe。是否继续？",
+        if MessageDialog.question(self, "启用 PawnIO 只读诊断",
+                                  "将加载已安装的官方驱动和 EC 模块。本次启动将禁用风扇调速，"
+                                  "不再使用 ec-probe。此操作不能恢复自动调速。是否继续？",
                                   defaultButton=MessageDialog.StandardButton.No) != MessageDialog.StandardButton.Yes:
             return
         self.pawnio_pending = True

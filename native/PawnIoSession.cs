@@ -59,6 +59,29 @@ namespace QDeck.Fans
             return !OwesRelease;
         }
 
+        // Production entry. It cannot reach Request(), arm a pair or perform a release.
+        // A failed read also consumes the only permit. No automatic retries.
+        internal int ServeDiagnostic(TextReader input, TextWriter output)
+        {
+            bool used = false;
+            var protocol = new FanProtocol(delegate(FanChannel channel, byte? target, CancellationToken stop)
+            {
+                if (used || target.HasValue || channel != FanChannel.Cpu || OwesRelease)
+                    return new ExchangeResult(ExchangeStatus.Unavailable);
+                used = true;
+                return exchange.Read(channel, stop, preflight: true);
+            });
+            output.WriteLine("ready diagnostic-1");
+            string line;
+            while ((line = input.ReadLine()) != null)
+            {
+                if (line.Length > 48) return 3;
+                output.WriteLine(protocol.Execute(line, CancellationToken.None));
+            }
+            return 0;
+        }
+
+        // Offline replay only while a failed read can strand manual targets.
         internal int Serve(TextReader input, TextWriter output, int timeoutMs)
         {
             var protocol = new FanProtocol(Request);

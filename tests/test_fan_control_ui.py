@@ -112,7 +112,7 @@ class FanControlUiTests(unittest.TestCase):
         self.assertTrue(w.ec.dry_run)
         w.cfg.set.assert_not_called()
 
-    def test_pawnio_is_opt_in_and_never_saves_follow(self):
+    def test_pawnio_diagnostic_cannot_enable_follow_or_save_a_mode(self):
         self.start_monitor(dry_run=True)
         w = self.window
         w.device_profile.pawnio_eligible = True
@@ -129,6 +129,8 @@ class FanControlUiTests(unittest.TestCase):
 
         def select():
             w.ec.pawnio = True
+            w.ec.pawnio_diagnostic_only = True
+            w.ec.probe_msg = "PawnIO 仅供单次读回诊断"
             return True, "ready"
 
         w.ec.select_pawnio = Mock(side_effect=select)
@@ -140,9 +142,12 @@ class FanControlUiTests(unittest.TestCase):
             w.ec.select_pawnio.assert_called_once()
             self.assertFalse(w.pawnio_button.isEnabled())
             w.ec.set_session_follow.assert_not_called()
-            w.change_mode(False)
-        w.ec.set_session_follow.assert_called_once_with(True)
-        w.cfg.set.assert_any_call(True, "control", "dry_run")
+            self.assertFalse(w.control_group.buttons()[1].isEnabled())
+            with patch.object(MessageDialog, "warning") as warning:
+                w.change_mode(False)
+                warning.assert_called_once()
+        w.ec.set_session_follow.assert_not_called()
+        w.cfg.set.assert_not_called()
         controls.deleteLater()
         page.deleteLater()
 

@@ -30,14 +30,14 @@ namespace QDeck.Fans
             {
                 var blob = PawnIoModule.VerifiedModule();
                 if (args[0] == "--check-module") { Console.WriteLine("verified"); return 0; }
-                if (args[0] != "--session" || !Supported()) { Console.WriteLine("unsupported"); return 2; }
+                if (args[0] != "--diagnostic" || !Supported()) { Console.WriteLine("unsupported"); return 2; }
                 using (var gate = new Mutex(false, @"Global\Access_EC"))
                 using (var module = new PawnIoModule(blob))
                 {
                     var session = new PawnIoSession(new PawnIoFanLink(module, gate), () =>
                         System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus ==
                             System.Windows.Forms.PowerLineStatus.Online);
-                    return session.Serve(Console.In, Console.Out, 45000);
+                    return session.ServeDiagnostic(Console.In, Console.Out);
                 }
             }
             catch (DllNotFoundException) { Console.WriteLine("library"); }
