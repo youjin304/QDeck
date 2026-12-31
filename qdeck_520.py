@@ -3623,6 +3623,9 @@ class Window(QWidget):
                 elif self.ec.last_fan_check and self.ec.last_fan_check in self.ec.probe_msg:
                     lines.append(self.ec.probe_msg)
                 lines.append(f"{stamp:%m-%d %H:%M:%S}  {operation} {reg} · {source} · {detail}")
+            if getattr(self.ec, "last_release_issue", ""):
+                for title, value in qdeck_diagnostics.fan_failure_details(self.ec):
+                    lines.append(f"{title} · {value}")
         if getattr(self.worker, "ec_fused", False):
             state = qdeck_diagnostics.ec_fuse_state(self.worker)
             lines.append(f"EC 保护 · {state}")

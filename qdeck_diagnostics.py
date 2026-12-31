@@ -329,6 +329,8 @@ def build_diagnostic_report(app=None, *, version="5.10", probe_buffer=True) -> s
             add("读回确认异常次数", getattr(ec, "confirm_fail_count", 0))
             add("启动自检", getattr(ec, "startup_probe_msg", "未知"))
             add("当前控制状态", getattr(ec, "probe_msg", "未知"))
+            for label, value in fan_failure_details(ec):
+                add(label, value)
             if getattr(ec, "last_fan_check", ""):
                 add("最近异常读回", ec.last_fan_check)
             add("上次错误", getattr(ec, "last_error", "") or "无")
@@ -389,6 +391,16 @@ class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
 
 class _MemoryCountersEx2(PROCESS_MEMORY_COUNTERS_EX):
     _fields_ = [("PrivateWorkingSetSize", ctypes.c_size_t), ("SharedCommitUsage", ctypes.c_ulonglong)]
+
+
+def fan_failure_details(ec):
+    """Bounded, in-memory evidence. Never query the controller from a report."""
+    for label, field in (("最近调速通信异常", "last_control_failure"),
+                         ("最近交还通信异常", "last_release_issue"),
+                         ("最近交还结果", "last_release_result")):
+        value = getattr(ec, field, "")
+        if isinstance(value, str) and value:
+            yield label, value
 
 
 def _process_memory_info(counter_type, handle=None):

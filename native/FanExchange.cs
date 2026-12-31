@@ -85,7 +85,16 @@ namespace QDeck.Fans
 
         // Null means that the current phase can proceed. Never consume an old
         // output byte while waiting to start another command.
-        enum Phase { Start, Input, Receive }
+        enum Phase { Start, Input, Receive, Target, Finish }
+
+        ExchangeResult PollTimeout(Phase phase, LinkStatus status)
+        {
+            // Reuse the final poll. Only Finish runs after submitting the target.
+            string detail = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "{0}:{1}:{2}", phase, pollLimit, (int)status);
+            return new ExchangeResult(ExchangeStatus.Timeout,
+                mayHaveWritten: phase == Phase.Finish, timeoutDetail: detail);
+        }
 
         ExchangeResult? Wait(Phase phase, CancellationToken stop)
         {
@@ -104,35 +113,39 @@ namespace QDeck.Fans
                 if (phase != Phase.Receive && ready) return new ExchangeResult(ExchangeStatus.UnexpectedOutput);
                 if ((status & LinkStatus.InputBusy) == 0 && (phase != Phase.Receive || ready)) return null;
             }
-            // Reuse the final poll. Never access the EC just to collect diagnostics.
-            return new ExchangeResult(ExchangeStatus.Timeout, timeoutDetail: string.Format(
-                System.Globalization.CultureInfo.InvariantCulture, "{0}:{1}:{2}", phase, pollLimit, (int)status));
+            return PollTimeout(phase, status);
+        }
+
+        static ExchangeResult Submitted(ExchangeStatus status)
+        {
+            return new ExchangeResult(status, mayHaveWritten: true);
         }
 
         // Only after the data-port write returned success. A single empty
         // status response can be checked within the original polling budget,
         // without dropping the lease or sending another command or data byte.
-        ExchangeStatus FinishWrite()
+        ExchangeResult FinishWrite()
         {
             bool missing = false;
+            LinkStatus status = LinkStatus.Clear;
             for (int i = 0; i < pollLimit; ++i)
             {
                 if (yieldWhilePolling && i > 0) Thread.Sleep(1);
-                var status = link.ReadStatus();
+                status = link.ReadStatus();
                 if (status == LinkStatus.Missing && !missing)
                 {
                     missing = true;
                     continue;
                 }
-                if ((status & (LinkStatus.Error | LinkStatus.Missing)) != 0) return ExchangeStatus.IoError;
-                if ((status & LinkStatus.OutputReady) != 0) return ExchangeStatus.UnexpectedOutput;
-                if (missing && (status & LinkStatus.SystemPending) != 0) return ExchangeStatus.IoError;
+                if ((status & (LinkStatus.Error | LinkStatus.Missing)) != 0) return Submitted(ExchangeStatus.IoError);
+                if ((status & LinkStatus.OutputReady) != 0) return Submitted(ExchangeStatus.UnexpectedOutput);
+                if (missing && (status & LinkStatus.SystemPending) != 0) return Submitted(ExchangeStatus.IoError);
                 if ((status & LinkStatus.InputBusy) != 0) continue;
                 interrupted = false;
                 // A later valid status permits recovery, never normalizes a fault.
-                return missing ? ExchangeStatus.StatusReadFailed : ExchangeStatus.Sent;
+                return Submitted(missing ? ExchangeStatus.StatusReadFailed : ExchangeStatus.Sent);
             }
-            return missing ? ExchangeStatus.IoError : ExchangeStatus.Timeout;
+            return missing ? Submitted(ExchangeStatus.IoError) : PollTimeout(Phase.Finish, status);
         }
 
         ExchangeResult Transfer(FanChannel channel, byte? target, CancellationToken stop)
@@ -166,15 +179,15 @@ namespace QDeck.Fans
                 if (!link.TrySelect(channel)) return new ExchangeResult(ExchangeStatus.IoError);
                 // After selecting a read address, only the response remains.
                 // Finish that bounded receive and discard it if the caller cancelled.
-                error = target.HasValue ? Wait(Phase.Input, stop) : Wait(Phase.Receive, CancellationToken.None);
+                error = target.HasValue ? Wait(Phase.Target, stop) : Wait(Phase.Receive, CancellationToken.None);
                 if (error.HasValue) return error.Value;
 
                 if (target.HasValue)
                 {
                     submitted = true;
                     if (!link.TrySend(target.Value))
-                        return new ExchangeResult(ExchangeStatus.IoError, mayHaveWritten: true);
-                    return new ExchangeResult(FinishWrite(), mayHaveWritten: true);
+                        return Submitted(ExchangeStatus.IoError);
+                    return FinishWrite();
                 }
 
                 byte value;

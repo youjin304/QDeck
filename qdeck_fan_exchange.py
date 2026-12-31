@@ -31,19 +31,37 @@ _ERRORS = frozenset({"Unavailable", "Busy", "Cancelled", "Timeout", "IoError",
                      "Unresolved", "UnexpectedOutput", "InvalidData"})
 
 _READ_PHASE = {"Start": "等待发送读命令", "Input": "等待发送寄存器地址", "Receive": "等待 EC 返回数据"}
+_WRITE_PHASE = {"Start": "等待发送写命令", "Input": "等待发送寄存器地址",
+                "Target": "等待发送目标值", "Finish": "等待 EC 处理目标值"}
 
 
-def _read_timeout(status):
-    if status == "Timeout:Exception":
-        return FanReply("Timeout", detail="底层调用抛出超时异常")
-    match = re.fullmatch(r"Timeout:(Start|Input|Receive):([1-9][0-9]{0,9}):([0-7])", status)
+def _timeout_reply(status, writing, sent):
+    prefix = "Timeout:Write:" if writing else "Timeout:"
+    if not status.startswith(prefix) or (sent and not writing):
+        raise ValueError("Inconsistent timeout direction")
+    payload = status[len(prefix):]
+    outcome = (" · 目标值可能已发出" if sent else " · 目标值未发出") if writing else ""
+    if payload == "Exception":
+        return FanReply("Timeout", may_have_written=sent, detail="底层调用抛出超时异常" + outcome)
+    match = re.fullmatch(r"([A-Za-z]+):([1-9][0-9]{0,9}):([0-7])", payload)
     if not match:
-        raise ValueError("Invalid read timeout")
+        raise ValueError("Invalid timeout")
     phase, polls, last = match.groups()
+    phases = _WRITE_PHASE if writing else _READ_PHASE
+    if phase not in phases or sent != (phase == "Finish") or int(polls) > 2**31 - 1:
+        raise ValueError("Inconsistent timeout phase")
     # Normalized LinkStatus flags, not the raw EC port byte.
     flags = int(last)
+    # A ready state, pending system event at Start, or stale output would have
+    # returned immediately. Reject inconsistent metadata as a protocol error.
+    if phase == "Receive":
+        if flags & 3 == 2:
+            raise ValueError("Receive was already ready")
+    elif flags not in (1, 5) or (phase == "Start" and flags != 1):
+        raise ValueError("Invalid busy state")
     state = f"输入忙={flags & 1} 输出就绪={(flags >> 1) & 1} 系统待处理={(flags >> 2) & 1}"
-    return FanReply("Timeout", detail=f"{_READ_PHASE[phase]} · {polls} 次轮询 · 末次 {state}")
+    return FanReply("Timeout", may_have_written=sent,
+                    detail=f"{phases[phase]}{outcome} · {polls} 次轮询 · 末次 {state}")
 
 
 def _valid_value(value):
@@ -60,8 +78,8 @@ def _decode(fields, channel, writing):
         if _valid_value(value) and str(value) == raw:
             return FanReply(status, value)
     elif raw == "-":
-        if not writing and not sent and status.startswith("Timeout:"):
-            return _read_timeout(status)
+        if status.startswith("Timeout:"):
+            return _timeout_reply(status, writing, sent)
         if writing and status in ("Sent", "StatusReadFailed") and sent:
             return FanReply(status, may_have_written=True)
         if status in _ERRORS and (not sent or writing and status in ("IoError", "Timeout", "UnexpectedOutput")):

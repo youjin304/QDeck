@@ -91,6 +91,10 @@ class ECController:
         self.control_notice = ""
         self.last_error = ""
         self.last_probe_failure = None
+        # A failed handback must not overwrite the operation that prompted it.
+        self.last_control_failure = ""
+        self.last_release_issue = ""
+        self.last_release_result = ""
         self._probe_log_last = {}
         self._warned_missing = False
         self.needs_admin = False
@@ -429,7 +433,7 @@ class ECController:
         if self._exchange is not None:
             reply = self._exchange_fan(reg, source, 6, value, allow_in_dry)
             if reply.status != "Sent":
-                self._record_probe_failure("写入", reg, source, reply.status)
+                self._record_probe_failure("写入", reg, source, reply.diagnostic)
                 # 仅交还时允许这条已发出的 FF 进入读回阶段，避免在已确认 FF
                 # 后再次写入。普通目标仍立即停写。任何通道缺少读回都不能交还。
                 return allow_in_dry and value == 255 and reply.status == "StatusReadFailed"
@@ -581,7 +585,10 @@ class ECController:
                 failures = self.fail_count
                 written = self._write_reg(reg, speed, source)
             if not written:
-                self._fan_control_failure(source, self.last_error or "风扇命令写入失败",
+                message = self.last_error or "风扇命令写入失败"
+                if self._exchange is not None:
+                    message = f"风扇 {reg} 目标 {speed}% · {message}"
+                self._fan_control_failure(source, message,
                                           recorded=self.fail_count != failures)
                 return FanApplyResult.FAILED
             if reg == self.REG_CPU and need_gpu:
@@ -665,7 +672,7 @@ class ECController:
                 return True
             read_failed = self.read_fail_count != before
             if read_failed:
-                value = "读取失败"
+                value = f"读取失败 · {reply.diagnostic}" if reply.detail else "读取失败"
             elif reply.status == "AmbiguousZero":
                 value = "零值（ec-probe 无法确认）"
             elif actual == 255:
@@ -711,8 +718,9 @@ class ECController:
             self.stop_writes()
         state = "已恢复自动调度" if restored else "自动调度未确认"
         self.probe_msg = f"{state if required else '已停止接管'} · {message}"
+        self.control_notice = self.probe_msg
         if precondition or not restored:
-            self.control_notice = self.last_fan_check = self.probe_msg
+            self.last_fan_check = self.probe_msg
         return False
 
     def _register_conflict(self, source):
@@ -789,6 +797,7 @@ class ECController:
     def _restore_unresolved(self) -> bool:
         # 双路共用一次会话。下层无法重新同步时，保留交还责任供显式重试。
         self.last_error = "风扇通信未同步，双路自动调度未确认"
+        self.last_release_result = self.last_error
         Log.write(f"[ec] {self.last_error}")
         return False
 
@@ -817,6 +826,7 @@ class ECController:
         if not self._register_ready:
             if self._exchange is not None:
                 self.last_error = "风扇通信进程已断开，自动调度未确认"
+                self.last_release_result = self.last_error
             return False
         if not self.restore_required:
             # 旧界面的显式强制恢复也必须通过双路检查。
@@ -837,14 +847,25 @@ class ECController:
                         return self._restore_unresolved()
             readings = {}
             for reg in registers:
-                reply = self._read_fan(reg, "恢复确认")
+                reply = self._read_fan(reg, "恢复确认", restoring=True)
                 if reply.status == "Unresolved":
                     return self._restore_unresolved()
-                readings[reg] = reply.value
-            pending = failed | {reg for reg, value in readings.items() if value != 255}
+                readings[reg] = reply.value if reply.status == "Read" else None
+            pending = {reg for reg, value in readings.items() if value != 255}
+            if not self.pawnio:
+                # The legacy process also requires a successful write acknowledgement.
+                pending |= failed
+            # PawnIoSession clears OwesRelease on a fresh CPU/GPU automatic pair.
+            # Do not send another FF after that proof. A faulted host stays read-only.
+            values = " · ".join(f"{reg}={value if value is not None else '未读到'}"
+                                for reg, value in readings.items())
+            state = "自动调度未确认" if pending else "已确认自动调度"
+            self.last_release_result = f"{_dt.datetime.now():%H:%M:%S} · 第 {attempt + 1} 轮 · {values} · {state}"
             if not pending:
                 self._clear_ownership()
                 self.probe_msg = self.startup_probe_msg
+                if self.pawnio and self.last_release_issue:
+                    self.control_notice = self.probe_msg = "交还期间通信异常，双路已读回自动档，本次仅监控"
                 Log.write(f"[ec] 已交回 EC 自动控制（第{attempt + 1}次，读回 {readings}，force={force}）")
                 return True
             Log.write(f"[ec] 恢复自动控制第{attempt + 1}次未确认，"
@@ -876,13 +897,23 @@ class ECController:
                 reply = self._exchange.exchange(channel, target, timeout=timeout, cancel_on_pause=cancel_on_pause)
                 self._write_attempted |= reply.may_have_written
                 op.result = reply.diagnostic
+            if reply.status not in ("Read", "Sent", "WaitCancelled", "Cancelled"):
+                event = f"{_dt.datetime.now():%H:%M:%S} · {action} ({reg}) · {source} · {reply.diagnostic}"
+                if restoring:
+                    if self.pawnio:
+                        # A faulted native session can still release, never re-arm.
+                        self.stop_writes()
+                    if reply.status != "Unresolved" or not self.last_release_issue:
+                        self.last_release_issue = event
+                else:
+                    self.last_control_failure = event
             if reply.status == "WaitCancelled":
                 raise _ApplyCancelled
             return reply
 
-    def _read_fan(self, reg, source="采样读回", *, timeout=8, cancel_on_pause=False):
+    def _read_fan(self, reg, source="采样读回", *, timeout=8, cancel_on_pause=False, restoring=False):
         if self._exchange is not None:
-            reply = self._exchange_fan(reg, source, timeout, cancel_on_pause=cancel_on_pause)
+            reply = self._exchange_fan(reg, source, timeout, cancel_on_pause=cancel_on_pause, restoring=restoring)
             if reply.status != "Read":
                 self._record_probe_failure("读取", reg, source, reply.diagnostic)
             return reply

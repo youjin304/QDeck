@@ -50,6 +50,12 @@ static class FanReplayHost
     static int Replay(string scenario, ReplayLink link)
     {
         var protocol = new FanProtocol(new FanExchange(link, 8));
+        PawnIoSession host = null;
+        if (scenario == "release-busy-auto" || scenario == "release-busy-manual")
+        {
+            host = new PawnIoSession(link, delegate { return true; });
+            protocol = new FanProtocol(host.Request);
+        }
         if (scenario == "timeout-start") link.Busy = true;
         if (scenario == "timeout-input") link.OnStatus = delegate { link.Busy = true; };
         if (scenario == "timeout-exception") link.OnStatus = delegate { throw new TimeoutException(); };
@@ -59,13 +65,31 @@ static class FanReplayHost
         {
             ++n;
             link.Fail = scenario == "lost" && n == 3 ? "lost" : null;
+            int before = link.Polls;
+            int delay = Array.IndexOf(new[] { "write-start", "write-input", "write-target", "write-finish" }, scenario);
+            if (delay >= 0 && n == 3)
+            {
+                link.Busy = delay == 0;
+                link.OnStatus = delegate { link.Busy = link.Polls - before >= delay; };
+            }
             link.Contended = (scenario == "busy" && n == 3) || (scenario == "late" && n == 4)
-                || (scenario == "retry-release" && n >= 4 && n <= 15);
+                || (scenario == "retry-release" && n >= 4 && n <= 15) || (host != null && n == 7);
+            // Firmware may already have reclaimed CPU when its release request was busy.
+            if (scenario == "release-busy-auto" && n == 7) link.Channels[0] = 255;
             link.ReadyAfter = (scenario == "no-ready" && n == 5) || scenario == "timeout-receive" ? 8 : 0;
             link.Stale = scenario == "stale" && n == 1;
             string reply;
             try { reply = protocol.Execute(line, CancellationToken.None); }
             catch (FormatException) { return 3; }
+            if (delay >= 0 && n == 3)
+            {
+                if (link.Polls - before != 8 + delay || link.Sends != (delay == 3 ? 1 : 0) || link.Locked)
+                    return 6;
+                link.Busy = false;
+                link.OnStatus = null;
+            }
+            if (host != null && n == 10 && host.OwesRelease != (scenario == "release-busy-manual"))
+                return 7;
             if (scenario.StartsWith("timeout-", StringComparison.Ordinal))
             {
                 int expected = scenario == "timeout-start" ? 8 : scenario == "timeout-input" ? 9 :

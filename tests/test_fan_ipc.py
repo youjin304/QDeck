@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from native.build import _compile
+from qdeck_diagnostics import fan_failure_details
 from qdeck_ec import ControlWorker, ECController, FanApplyResult
 from qdeck_fan_exchange import FanExchangeClient, FanReply, _decode
 from qdeck_hardware import firmware_profile, match_device_profile
@@ -23,7 +24,8 @@ class FanIpcTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         cls.exe = _compile(Path(folder.name) / "replay.exe",
                            [root / "native/FanExchange.cs", root / "native/FanProtocol.cs",
-                            root / "native/PawnIoFanLink.cs", root / "tests/PawnIoReplay.cs",
+                            root / "native/PawnIoFanLink.cs", root / "native/PawnIoSession.cs",
+                            root / "tests/PawnIoReplay.cs",
                             root / "tests/ReplayLink.cs", root / "tests/FanReplayHost.cs"], [], True)
 
     def start(self, scenario="normal"):
@@ -159,6 +161,12 @@ class FanIpcTests(unittest.TestCase):
         self.assertTrue(ec.dry_run)
         self.assertTrue(all(r == FanReply("Unresolved") for _, _, r in self.calls[3:]))
         self.assertEqual([(c, v) for c, v in self.writes() if v != 255], [("cpu", 45)])
+        report = dict(fan_failure_details(ec))
+        self.assertIn("IoError", report["最近调速通信异常"])
+        self.assertIn("0x2C", report["最近调速通信异常"])
+        self.assertIn("Unresolved", report["最近交还通信异常"])
+        self.assertIn("未确认", report["最近交还结果"])
+        self.assertEqual(len(self.calls), 5)
 
     def test_pawnio_unexpected_output_after_send_preserves_uncertainty(self):
         ec = self.controller("pawnio-stale")
@@ -204,10 +212,47 @@ class FanIpcTests(unittest.TestCase):
     def test_lost_write_reply_recovers_without_repeating_target(self):
         ec = self.controller("lost")
         self.assertIs(ec.apply_result(55, 60), FanApplyResult.FAILED)
-        self.assertEqual(self.calls[2][2], FanReply("Timeout", None, True))
+        reply = self.calls[2][2]
+        self.assertEqual(reply.status, "Timeout")
+        self.assertTrue(reply.may_have_written)
+        self.assertIn("底层调用抛出超时异常", reply.detail)
         self.assertEqual(self.writes(), [("cpu", 55), ("cpu", 255), ("gpu", 255)])
         self.assertFalse(ec.restore_required)
         self.assertTrue(ec.dry_run)
+
+    def test_write_timeout_keeps_phase_and_submission_boundary(self):
+        for stage, label in (("start", "等待发送写命令"), ("input", "等待发送寄存器地址"),
+                             ("target", "等待发送目标值"), ("finish", "等待 EC 处理目标值")):
+            with self.subTest(stage=stage):
+                ec = self.controller("write-" + stage)
+                self.assertIs(ec.apply_result(55, 60), FanApplyResult.FAILED)
+                reply = self.calls[2][2]
+                self.assertEqual(reply.status, "Timeout")
+                self.assertIs(reply.may_have_written, stage == "finish")
+                self.assertIn("8 次轮询", reply.detail)
+                self.assertIn(label, ec.control_notice)
+                self.assertIn("目标值可能已发出" if stage == "finish" else "目标值未发出", reply.detail)
+                self.assertEqual(self.writes(), [("cpu", 55)] +
+                                 ([("cpu", 255), ("gpu", 255)] if stage == "finish" else []))
+                self.assertFalse(ec.restore_required)
+                self.assertTrue(ec.dry_run)
+                self.assertIn(label, dict(fan_failure_details(ec))["最近调速通信异常"])
+
+    def test_pawnio_release_busy_uses_same_round_pair_and_keeps_fault_visible(self):
+        for mode in ("auto", "manual"):
+            with self.subTest(mode=mode), patch("qdeck_ec.ac_line_status", return_value=1):
+                ec = self.controller("release-busy-" + mode)
+                ec.pawnio = ec.session_armed = True
+                self.assertIs(ec.apply_result(55, 60), FanApplyResult.APPLIED)
+                self.assertTrue(ec.restore_auto())
+                self.assertFalse(ec.restore_required)
+                self.assertTrue(ec.pawnio_locked)
+                expected = [("cpu", 255), ("gpu", 255)] + ([("cpu", 255)] if mode == "manual" else [])
+                self.assertEqual(self.writes()[2:], expected)
+                self.assertEqual([r.value for _, _, r in self.calls[-2:]], [255, 255])
+                report = dict(fan_failure_details(ec))
+                self.assertIn("Busy", report["最近交还通信异常"])
+                self.assertIn("已确认自动调度", report["最近交还结果"])
 
     def test_expired_success_reply_is_discarded_during_recovery(self):
         ec = self.controller("late")
@@ -275,9 +320,18 @@ class FanIpcTests(unittest.TestCase):
         self.assertEqual(ec.read_fail_count, 0)
         self.assertEqual(len(self.calls), 1)
 
-    def test_timeout_metadata_only_allowed_on_failed_reads(self):
+    def test_timeout_metadata_must_agree_with_direction_phase_and_submission(self):
         self.assertEqual(_decode(["cpu", "Timeout", "-", "0"], "cpu", False), FanReply("Timeout"))
         for status, value, flag, writing in (("Timeout:Start:8:1", "-", "0", True),
+                                              ("Timeout:Write:Start:8:1", "-", "0", False),
+                                              ("Timeout:Write:Receive:8:0", "-", "0", True),
+                                              ("Timeout:Write:Finish:8:1", "-", "0", True),
+                                              ("Timeout:Write:Target:8:1", "-", "1", True),
+                                              ("Timeout:Write:Finish:8:1", "255", "1", True),
+                                              ("Timeout:Write:Target:9999999999:1", "-", "0", True),
+                                              ("Timeout:Write:Start:32:5", "-", "0", True),
+                                              ("Timeout:Write:Finish:32:0", "-", "1", True),
+                                              ("Timeout:Receive:32:2", "-", "0", False),
                                               ("Timeout:Start:8:1", "255", "0", False),
                                               ("Timeout:Start:8:1", "-", "1", False),
                                               ("Timeout:Unknown:8:1", "-", "0", False),
