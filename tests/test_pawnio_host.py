@@ -34,7 +34,7 @@ class PawnIoHostTests(unittest.TestCase):
         self.addCleanup(proc.stderr.close)
         client = FanExchangeClient(proc, diagnostic_only=diagnostic_only)
         self.addCleanup(client.close)
-        expected = b"ready diagnostic-1" if mode == "diagnostic" else b"ready 1"
+        expected = b"ready diagnostic-1" if mode == "--diagnostic" else b"ready 1"
         self.assertEqual(client._responses.get(timeout=5).strip(), expected)
         return client
 
@@ -74,8 +74,13 @@ class PawnIoHostTests(unittest.TestCase):
             (folder / "LpcACPIEC.bin").write_bytes(b"replay")
             client = FanExchangeClient.open_pawnio()
             self.addCleanup(client.close)
-            self.assertTrue(client.pulse())
-            self.preflight(client)
+            self.assertTrue(client.diagnostic_only)
+            self.assertFalse(client.pulse())
+            self.assertEqual(self.exchange(client, "cpu", 35), FanReply("Unavailable"))
+            self.assertEqual(self.exchange(client, "gpu"), FanReply("Unavailable"))
+            self.assertEqual(self.exchange(client, "cpu"), FanReply("Read", 255))
+            self.assertEqual(self.exchange(client, "cpu"), FanReply("Unavailable"))
+            self.assertEqual(client.last_answered, 1)
             client.close()
             self.assertEqual(client.process.returncode, 0)
 
@@ -136,7 +141,7 @@ class PawnIoHostTests(unittest.TestCase):
 
     def test_native_diagnostic_rejects_writes_and_second_read_without_port_access(self):
         # Bypass the client-side guard in this memory-only replay to test the host.
-        client = self.start("diagnostic")
+        client = self.start("--diagnostic")
         for ch, target in (("cpu", 35), ("gpu", 40), ("cpu", 255), ("gpu", None)):
             self.assertEqual(self.exchange(client, ch, target), FanReply("Unavailable"))
         self.assertEqual(self.exchange(client, "cpu"), FanReply("Read", 255))
@@ -146,7 +151,7 @@ class PawnIoHostTests(unittest.TestCase):
 
     def test_diagnostic_controller_refuses_takeover_and_never_writes_on_shutdown(self):
         ec = self.controller()
-        client = self.start("diagnostic", diagnostic_only=True)
+        client = self.start("--diagnostic", diagnostic_only=True)
         with patch.object(FanExchangeClient, "open_pawnio", return_value=client):
             self.assertTrue(ec.select_pawnio()[0])
         self.assertFalse(ec.can_control)

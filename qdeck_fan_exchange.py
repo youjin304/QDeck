@@ -167,6 +167,8 @@ class FanExchangeClient:
 
     def pulse(self):
         """Sampling-thread heartbeat. No status or EC access is requested."""
+        if self.diagnostic_only:
+            return False
         with self._lock:
             if not self.connected:
                 return False

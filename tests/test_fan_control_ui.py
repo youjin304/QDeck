@@ -66,9 +66,13 @@ class FanControlUiTests(unittest.TestCase):
         self.start_monitor(dry_run=False)
         w = self.window
         w.ec.pawnio = True
+        w.ec.pawnio_diagnostic_only = True
+        w.ec.probe_msg = "PawnIO 仅供单次读回诊断"
         controls = w.control_settings()
         follow = w.control_group.buttons()[1]
-        self.assertTrue(follow.isChecked())
+        # Even a stale control snapshot cannot make a diagnostic host follow.
+        self.assertFalse(follow.isChecked())
+        self.assertFalse(follow.isEnabled())
         w.ec.pawnio_locked = w.ec.dry_run = True
         w.ec.can_control = False
         w.ec.probe_msg = "0x2C 读取超时"
@@ -78,7 +82,8 @@ class FanControlUiTests(unittest.TestCase):
         self.assertFalse(follow.isEnabled())
         self.assertIn("已锁定", follow.text())
         self.assertIn("0x2C", w.control_readiness.text())
-        self.assertIn("重启 QDeck", follow.toolTip())
+        self.assertIn("读取超时", follow.toolTip())
+        self.assertNotIn("重启 QDeck", follow.toolTip())
         w.apply_now()
         w.curve_notice.assert_called_once_with("跟随曲线已锁定", w.control_readiness.text(), warning=False)
         w.fan_restore_confirmed = False
