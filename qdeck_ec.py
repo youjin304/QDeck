@@ -250,6 +250,10 @@ class ECController:
                 and not self._stop_writes.is_set())
 
     @property
+    def pawnio_locked(self) -> bool:
+        return self.pawnio and self._stop_writes.is_set() and not self.restore_required
+
+    @property
     def _register_ready(self):
         return self._exchange.connected if self._exchange is not None else bool(self.exe)
 

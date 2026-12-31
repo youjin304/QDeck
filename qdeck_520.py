@@ -1285,6 +1285,13 @@ class Window(QWidget):
                      "mode_curves", "自定义模式", save=False)
         self.select_mode("自定义模式")
 
+    def pawnio_lock_notice(self):
+        # Never offer a restart when an outstanding release needs attention.
+        if (self.fan_restore_pending or not self.fan_restore_confirmed
+                or getattr(self.ec, "pawnio_locked", False) is not True):
+            return ""
+        return f"{self.ec.probe_msg}。如需重试，请从托盘退出并重启 QDeck，再选择 PawnIO。"
+
     def apply_now(self):
         if not self.device_profile.has_fan_control:
             self.curve_notice("跟随曲线不可用", FAN_CONTROL_UNAVAILABLE, warning=False)
@@ -1293,7 +1300,13 @@ class Window(QWidget):
             self.curve_notice("应用曲线", "监控尚未就绪，请稍后重试。")
             return
         if self.ec.dry_run:
-            self.curve_notice("只读监控", "当前由本机调度。切到「跟随曲线」后可以应用。", warning=False)
+            locked = self.pawnio_lock_notice()
+            if locked:
+                self.curve_notice("跟随曲线已锁定", locked, warning=False)
+            elif self.fan_restore_pending or not self.fan_restore_confirmed:
+                self.curve_notice("只读监控", "请先确认风扇控制权已交还。", warning=False)
+            else:
+                self.curve_notice("只读监控", "当前由本机调度。切到「跟随曲线」后可以应用。", warning=False)
             return
         if not self.ec.can_control:
             self.curve_notice("应用曲线", "EC 通道当前不可用。")
@@ -2500,7 +2513,16 @@ class Window(QWidget):
             available, following = self.fan_control_state() if control_state is None else control_state
             read_only.setEnabled(not self.fan_restore_pending)
             follow.setEnabled(available)
+            # Toggling a PerformanceButton restores its caption and tooltip.
             (follow if following else read_only).setChecked(True)
+            locked = self.pawnio_lock_notice()
+            if bool(locked) != getattr(follow, "_showing_lock", False):
+                follow.mode_name = "跟随曲线已锁定" if locked else "跟随曲线"
+                follow.setAccessibleName(follow.mode_name)
+                follow.refresh_face()
+                follow._showing_lock = bool(locked)
+            if locked:
+                follow.setToolTip(locked)
             if self.fan_restore_pending:
                 text = "正在交还风扇控制权…"
             elif not self.fan_restore_confirmed:
@@ -2509,6 +2531,8 @@ class Window(QWidget):
                 text = "当前会话仅监控。"
             elif self.ec is None:
                 text = "正在检查风扇控制通道…"
+            elif locked:
+                text = locked
             elif self.worker and self.worker.latest.get("gpu_disabled"):
                 text = "独显已禁用，缺少独显温度，双风扇曲线已暂停。"
             elif getattr(self.ec, "pawnio", False) is True:

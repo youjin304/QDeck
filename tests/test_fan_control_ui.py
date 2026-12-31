@@ -62,6 +62,32 @@ class FanControlUiTests(unittest.TestCase):
         self.assertFalse(w.pawnio_pending)
         w.curve_notice.assert_called_once_with("PawnIO", "unavailable", warning=True)
 
+    def test_locked_pawnio_explains_disabled_follow_and_apply(self):
+        self.start_monitor(dry_run=False)
+        w = self.window
+        w.ec.pawnio = True
+        controls = w.control_settings()
+        follow = w.control_group.buttons()[1]
+        self.assertTrue(follow.isChecked())
+        w.ec.pawnio_locked = w.ec.dry_run = True
+        w.ec.can_control = False
+        w.ec.probe_msg = "0x2C 读取超时"
+        w.curve_notice = Mock()
+        w.update_device_controls()
+        self.assertFalse(follow.isChecked())
+        self.assertFalse(follow.isEnabled())
+        self.assertIn("已锁定", follow.text())
+        self.assertIn("0x2C", w.control_readiness.text())
+        self.assertIn("重启 QDeck", follow.toolTip())
+        w.apply_now()
+        w.curve_notice.assert_called_once_with("跟随曲线已锁定", w.control_readiness.text(), warning=False)
+        w.fan_restore_confirmed = False
+        w.update_device_controls()
+        self.assertNotIn("重启", w.control_readiness.text())
+        self.assertIn("交还", w.control_readiness.text())
+        self.assertFalse(follow.toolTip())
+        controls.deleteLater()
+
     def test_pawnio_is_opt_in_and_never_saves_follow(self):
         self.start_monitor(dry_run=True)
         w = self.window

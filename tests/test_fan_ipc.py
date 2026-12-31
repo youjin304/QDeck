@@ -256,6 +256,7 @@ class FanIpcTests(unittest.TestCase):
                 self.assertEqual(ec.read_fail_count, 1)
                 self.assertFalse(ec.restore_required)
                 self.assertTrue(ec.dry_run)
+                self.assertTrue(ec.pawnio_locked)
                 # A latched stop rejects even a new request before entering _apply_locked.
                 self.assertIs(ec.apply_result(55, 60), FanApplyResult.FAILED)
                 self.assertEqual(len(self.calls), 1)
