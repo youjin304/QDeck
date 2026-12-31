@@ -642,9 +642,16 @@ class ECController:
         for attempt in range(2):
             if attempt and (self._stop_writes.wait(0.12) or self.dry_run):
                 break
+            read_started = time.monotonic()
+            timeout = 8
+            if attempt:
+                # A fresh ec-probe process can take over a second to start.
+                # Borrow unused time from the first read, never from recovery.
+                timeout = 1 if self._exchange is not None else min(2.5, max(1, 9 - (read_started - started)))
             before = self.read_fail_count
             reply = self._read_fan(reg, "写入复核" if attempt else "写入确认",
-                                   timeout=1 if attempt else 8, cancel_on_pause=True)
+                                   timeout=timeout, cancel_on_pause=True)
+            read_finished = time.monotonic()
             actual = reply.value
             confirmed = reply.status == "Read" and actual == target
             if confirmed and not attempt:
@@ -660,11 +667,13 @@ class ECController:
                 value = "格式或范围异常"
             else:
                 value = f"{actual}%"
-            readings.append(f"{value} ({(time.monotonic() - started)*1000:.0f} ms)")
+            readings.append(f"{value} ({(read_finished - read_started)*1000:.0f} ms)")
             retryable = reply.status in ("Read", "AmbiguousZero") and actual != 255
             if confirmed or not retryable or (target == 0 and reply.status == "AmbiguousZero"):
                 break
         detail = f"风扇 {reg} 目标 {target}% · 读回 " + " → ".join(readings)
+        if len(readings) > 1:
+            detail += f" · 合计 {(read_finished - started)*1000:.0f} ms"
         self.last_fan_check = ("延迟复核通过 · " if confirmed else "") + detail
         if confirmed:
             Log.write(f"[ec] 延迟复核通过 [{source}] {detail}")

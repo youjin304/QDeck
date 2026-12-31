@@ -331,6 +331,45 @@ class FanLifecycleTests(unittest.TestCase):
         self.assertIn("无法确认", self.ec.last_fan_check)
         self.assertEqual(self.ec.confirm_fail_count, 1)
 
+    def test_slow_probe_recheck_fits_budget_and_reports_each_duration(self):
+        from qdeck_fan_exchange import FanReply
+        now = [0.0]
+        def read(reg, source, *, timeout, cancel_on_pause):
+            self.assertEqual(reg, self.gpu)
+            if source == "写入确认":
+                now[0] += 1.295
+                return FanReply("AmbiguousZero")
+            self.assertGreaterEqual(timeout, 1.285)
+            now[0] += 1.285
+            return FanReply("Read", 52)
+        def delay(seconds):
+            now[0] += seconds
+            return False
+        with patch("qdeck_ec.time.monotonic", side_effect=lambda: now[0]), \
+                patch.object(self.ec._stop_writes, "wait", side_effect=delay), \
+                patch.object(self.ec, "_read_fan", side_effect=read) as calls:
+            self.assertTrue(self.ec._confirm_fan(self.gpu, 52, "auto"))
+        self.assertEqual(calls.call_count, 2)
+        self.assertIn("1295 ms", self.ec.last_fan_check)
+        self.assertIn("1285 ms", self.ec.last_fan_check)
+        self.assertIn("2700 ms", self.ec.last_fan_check)
+        self.run.assert_not_called()
+
+    def test_recheck_retains_short_ipc_deadline_and_bounds_slow_probe(self):
+        from qdeck_fan_exchange import FanReply
+        for backend, elapsed, expected in ((Mock(), 1.2, 1), (None, 7.9, 1.1), (None, 1.4, 2.5)):
+            with self.subTest(elapsed=elapsed), patch.object(self.ec, "_exchange", backend), \
+                    patch.object(self.ec._stop_writes, "wait", return_value=False), \
+                    patch("qdeck_ec.time.monotonic", return_value=0) as clock:
+                def read(*args, **kwargs):
+                    if clock.return_value == 0:
+                        clock.return_value = elapsed
+                        return FanReply("Read", 51)
+                    self.assertAlmostEqual(kwargs["timeout"], expected)
+                    return FanReply("Read", 52)
+                with patch.object(self.ec, "_read_fan", side_effect=read):
+                    self.assertTrue(self.ec._confirm_fan(self.gpu, 52, "auto"))
+
     def test_nonzero_target_with_two_zero_replies_still_releases(self):
         self.replay("255", "255", "", "", "0", "0", "", "", "255", "255")
         self.assertIs(self.ec.apply_result(55, 60), FanApplyResult.FAILED)

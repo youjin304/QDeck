@@ -195,6 +195,7 @@ class KeyboardPanel(QObject):
         self.process = None
         self.cancel = _GuardCancel()
         self.heartbeat = QTimer(self, interval=250)
+        self._pulse_deferred = False
         self.heartbeat.timeout.connect(self.pulse)
         self.timer = QTimer(self, interval=250)
         self.timer.timeout.connect(self.render)
@@ -806,7 +807,14 @@ class KeyboardPanel(QObject):
                 self.stop_guard("ack_timeout")
                 return
             self.pulses.put_nowait(now)
+            self._pulse_deferred = False
         except Full:
+            # A single delayed sender tick need not end a verified OEM session.
+            # Keep the original timestamp. The guard still enforces 750 ms on
+            # both the pending pulse and the previous one, even after a stall.
+            if self.oem_session and self.phase == "locked" and not self._pulse_deferred:
+                self._pulse_deferred = True
+                return
             self.stop_guard("queue_full")
 
     def start_guard(self, mode):
@@ -830,6 +838,7 @@ class KeyboardPanel(QObject):
         self.cancel = _GuardCancel()
         if mode in self.HEARTBEAT_MODES:
             self.pulses = Queue(maxsize=1)
+            self._pulse_deferred = False
         threading.Thread(target=self.guard, name="keyboard-guard", daemon=True).start()
 
     def toggle_lock(self):

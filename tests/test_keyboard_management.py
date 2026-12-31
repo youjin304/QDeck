@@ -328,6 +328,37 @@ class KeyboardTests(unittest.TestCase):
             self.assertIn("未能确认恢复", panel.hint.text())
         owner.close()
 
+    def test_oem_locked_single_busy_tick_preserves_original_timestamp(self):
+        from queue import Queue
+        from qdeck_keyboard import KeyboardPanel, _GuardCancel
+        panel = Mock(guard_mode="oem", phase="locked", cancel=_GuardCancel(),
+                     pulses=Queue(maxsize=1), last_ack=1000, oem_session=True,
+                     HEARTBEAT_MODES=KeyboardPanel.HEARTBEAT_MODES,
+                     ACK_TIMEOUT_MS=KeyboardPanel.ACK_TIMEOUT_MS)
+        with patch("qdeck_keyboard._ticks", side_effect=[1000, 1250, 1500, 1750, 2000]):
+            KeyboardPanel.pulse(panel)
+            KeyboardPanel.pulse(panel)
+            panel.stop_guard.assert_not_called()
+            self.assertEqual(panel.pulses.get_nowait(), 1000)
+            KeyboardPanel.pulse(panel)
+            KeyboardPanel.pulse(panel)
+            panel.stop_guard.assert_not_called()
+            KeyboardPanel.pulse(panel)
+            panel.stop_guard.assert_called_once_with("queue_full")
+
+    def test_oem_backpressure_does_not_hide_lost_ack_or_delay_arming_failure(self):
+        from queue import Queue
+        from qdeck_keyboard import KeyboardPanel, _GuardCancel
+        for phase, now, reason in (("locked", 2500, "ack_timeout"), ("waiting", 1250, "queue_full")):
+            panel = Mock(guard_mode="oem", phase=phase, cancel=_GuardCancel(),
+                         pulses=Queue(maxsize=1), last_ack=1000, oem_session=True,
+                         HEARTBEAT_MODES=KeyboardPanel.HEARTBEAT_MODES,
+                         ACK_TIMEOUT_MS=KeyboardPanel.ACK_TIMEOUT_MS)
+            panel.pulses.put_nowait(1000)
+            with patch("qdeck_keyboard._ticks", return_value=now):
+                KeyboardPanel.pulse(panel)
+            panel.stop_guard.assert_called_once_with(reason)
+
     def test_filter_heartbeat_fails_closed_on_backpressure(self):
         from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout
         from qdeck_keyboard import KeyboardPanel
